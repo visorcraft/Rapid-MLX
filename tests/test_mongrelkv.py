@@ -2720,6 +2720,190 @@ class TestRapidMLXMongrelKV(unittest.TestCase):
         bytes_plain = sched._estimate_request_kv_bytes(req_plain)
         self.assertEqual(bytes_mk, bytes_plain + 4 * 100)
 
+    def test_host_validation_and_vectorized_extraction_invariants(self) -> None:
+        """Verify zero FP32 decode in validate_rapid_mongrelkv_compatibility, MKKV fast-path, and vectorized MHSP extraction."""
+        from unittest import mock
+
+        import mongrelkv as canonical_mk
+
+        # 1. MKKV validation skips redundant _check_finite_numpy when target_dtype != float16,
+        #    but still runs and catches overflow when target_dtype == float16.
+        bmodel = _make_bolt_gemma4_model()
+        mkkv_blob = _capture_bolt_mkkv_v2(bmodel, [4, 5, 6])
+        parsed_mkkv = parse_mkkv(mkkv_blob)
+        with mock.patch.object(
+            rapid_mk,
+            "_check_finite_numpy",
+            side_effect=AssertionError("must not re-scan validated MKKV on non-float16"),
+        ):
+            rapid_mk.validate_rapid_mongrelkv_compatibility(
+                bmodel, parsed_mkkv, pos_offset=0, num_prompt_tokens=4
+            )
+
+        # Float16 model MUST still reject MKKV values overflowing FP16 (> 65504.0).
+        f16_bmodel = _make_bolt_gemma4_model()
+        f16_bmodel.model.embed_tokens.weight = mx.zeros(
+            f16_bmodel.model.embed_tokens.weight.shape, dtype=mx.float16
+        )
+        ov_mkkv_blob = encode_mkkv_v2(
+            scope="fa_5_11_17_23",
+            n_tokens=2,
+            layers_kv={
+                lid: (
+                    np.full((2, 2, 64), 70000.0 if lid == 5 else 0.5, dtype=np.float32),
+                    np.zeros((2, 2, 64), dtype=np.float32),
+                )
+                for lid in (5, 11, 17, 23)
+            },
+            layer_quants={lid: KvQuantKind.BF16 for lid in (5, 11, 17, 23)},
+        )
+        with self.assertRaises(MongrelKVCompatibilityError):
+            rapid_mk.validate_rapid_mongrelkv_compatibility(
+                f16_bmodel, parse_mkkv(ov_mkkv_blob), pos_offset=0, num_prompt_tokens=4
+            )
+
+        # 2. MHSP & CHSP validation MUST NOT call decode_hybrid_kv_tensor, while still
+        #    rejecting truncated KV bytes and Q8_0 float16 overflow.
+        qmodel = _make_qwen4_model()
+        cmodel = _make_cascade_nemotron_model()
+        qblob = _capture_qwen4_mhsp(
+            qmodel, [2, 3, 4, 5, 6, 7, 8, 9], HybridRecurrentQuant.INT8_G32
+        )
+        cblob = _capture_cascade_chsp(
+            cmodel, [2, 3, 4, 5], HybridRecurrentQuant.INT8_G32
+        )
+        parsed_q = parse_mhsp(qblob)
+        parsed_c = parse_chsp(cblob)
+        with mock.patch.object(
+            canonical_mk,
+            "decode_hybrid_kv_tensor",
+            side_effect=AssertionError("validate must not decode full FP32 KV"),
+        ):
+            rapid_mk.validate_rapid_mongrelkv_compatibility(qmodel, parsed_q)
+            rapid_mk.validate_rapid_mongrelkv_compatibility(cmodel, parsed_c)
+
+        # Truncated CHSP KV bytes still rejected fail-closed.
+        bad_cpage = CascadeStatePage(
+            envelope=parsed_c.envelope,
+            header=parsed_c.header,
+            mamba_layers=parsed_c.mamba_layers,
+            attn_layers=(
+                CascadeAttnLayer(
+                    k_bytes=parsed_c.attn_layers[0].k_bytes[:-2],
+                    v_bytes=parsed_c.attn_layers[0].v_bytes,
+                ),
+            ),
+            last_hidden=parsed_c.last_hidden,
+        )
+        with self.assertRaises(rapid_mk.MongrelKVValidationError):
+            rapid_mk.validate_rapid_mongrelkv_compatibility(cmodel, bad_cpage)
+
+        # Q8_0 float16 overflow still rejected fail-closed without full FP32 decode.
+        f16_cargs = nemotron_h.ModelArgs(
+            model_type="nemotron_h",
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            max_position_embeddings=256,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            attention_bias=False,
+            mamba_num_heads=4,
+            mamba_head_dim=16,
+            mamba_proj_bias=False,
+            ssm_state_size=16,
+            conv_kernel=4,
+            n_groups=2,
+            mlp_bias=False,
+            layer_norm_epsilon=1e-5,
+            use_bias=False,
+            use_conv_bias=True,
+            hybrid_override_pattern="MM*",
+            num_hidden_layers=3,
+            head_dim=32,
+        )
+        f16_cmodel = nemotron_h.Model(f16_cargs)
+        f16_cmodel.backbone.embeddings.weight = mx.zeros(
+            f16_cmodel.backbone.embeddings.weight.shape, dtype=mx.float16
+        )
+        ov_q8 = encode_hybrid_kv_tensor(
+            np.full(
+                (parsed_c.envelope.n_pos, 2, 32),
+                70000.0,
+                dtype=np.float32,
+            ),
+            CascadeKvType.Q8_0,
+        )
+        ov_cpage = CascadeStatePage(
+            envelope=parsed_c.envelope,
+            header=CascadeHeader(
+                hidden=parsed_c.header.hidden,
+                n_mamba=parsed_c.header.n_mamba,
+                n_attn=parsed_c.header.n_attn,
+                n_heads=2,
+                n_kv_heads=2,
+                head_dim=32,
+                rope_dim=0,
+                ssm_conv_kernel=parsed_c.header.ssm_conv_kernel,
+                ssm_inner_size=parsed_c.header.ssm_inner_size,
+                ssm_n_groups=parsed_c.header.ssm_n_groups,
+                ssm_state_size=parsed_c.header.ssm_state_size,
+                ssm_n_heads=parsed_c.header.ssm_n_heads,
+                ssm_head_dim=parsed_c.header.ssm_head_dim,
+                kv_type=CascadeKvType.Q8_0,
+                last_hidden_valid=parsed_c.header.last_hidden_valid,
+                position_contract=parsed_c.header.position_contract,
+                layer_pattern=parsed_c.header.layer_pattern,
+            ),
+            mamba_layers=parsed_c.mamba_layers,
+            attn_layers=(
+                CascadeAttnLayer(
+                    k_bytes=ov_q8,
+                    v_bytes=encode_hybrid_kv_tensor(
+                        np.zeros(
+                            (parsed_c.envelope.n_pos, 2, 32),
+                            dtype=np.float32,
+                        ),
+                        CascadeKvType.Q8_0,
+                    ),
+                ),
+            ),
+            last_hidden=parsed_c.last_hidden,
+        )
+        with self.assertRaises(MongrelKVCompatibilityError):
+            rapid_mk.validate_rapid_mongrelkv_compatibility(f16_cmodel, ov_cpage)
+
+        # 3. Vectorized MHSP indexer extraction matches exact ring wrap (n_pos=72) & empty pool (n_pos=2).
+        for n_pos in (72, 2):
+            qcache = qmodel.make_cache()
+            toks = [1 + (i % 50) for i in range(n_pos)]
+            _ = qmodel(mx.array([toks], dtype=mx.int32), cache=qcache)
+            mx.eval([c.state for c in qcache])
+            qsa_lid = rapid_mk.describe_rapid_mongrelkv_capabilities(qmodel).global_layers[0]
+            idx_c = qcache[qsa_lid][1]
+            raw_k = np.asarray(idx_c.keys[0, 0, :n_pos, :].astype(mx.float32))
+            blk_v = np.asarray(idx_c.values[0, 0, :n_pos, :].astype(mx.float32))
+            stride = int(qmodel.layers[qsa_lid].self_attn.indexer.compress_ratio)
+            n_pool = n_pos // stride
+
+            extracted = rapid_mk.extract_rapid_mhsp_page(qmodel, qcache, toks)
+            parsed_ex = parse_mhsp(extracted)
+            qsa_state = next(l for l in parsed_ex.layers if l.row.layer_id == qsa_lid)
+            self.assertEqual(qsa_state.indexer.pooled_keys.shape[0], n_pool)
+            for blk in range(n_pool):
+                np.testing.assert_allclose(
+                    qsa_state.indexer.pooled_keys[blk],
+                    blk_v[(blk + 1) * stride - 1],
+                    atol=1e-6,
+                )
+            ring_start = max(0, n_pos - MHSP_INDEXER_RING_ENTRIES)
+            for p in range(ring_start, n_pos):
+                np.testing.assert_allclose(
+                    qsa_state.indexer.ring[p & (MHSP_INDEXER_RING_ENTRIES - 1)],
+                    raw_k[p],
+                    atol=1e-6,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

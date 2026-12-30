@@ -76,7 +76,6 @@ try:
         Qwen4LayerState,
         Qwen4StatePage,
         compute_mongrelkv_cache_key,
-        decode_hybrid_kv_tensor,
         encode_chsp,
         encode_hybrid_kv_tensor,
         encode_mhsp,
@@ -85,6 +84,7 @@ try:
         extract_chat_system_prompt,
         load_mongrelkv_page,
         rebase_partial_rope_keys,
+        validate_hybrid_kv_bytes,
         verify_effective_system_prompt,
         verify_local_model_base_fingerprint,
     )
@@ -146,7 +146,6 @@ except ImportError:
     Qwen4LayerState = None
     Qwen4StatePage = None
     compute_mongrelkv_cache_key = None
-    decode_hybrid_kv_tensor = None
     encode_chsp = None
     encode_hybrid_kv_tensor = None
     encode_mhsp = None
@@ -155,6 +154,7 @@ except ImportError:
     extract_chat_system_prompt = None
     load_mongrelkv_page = None
     rebase_partial_rope_keys = None
+    validate_hybrid_kv_bytes = None
     verify_effective_system_prompt = None
     verify_local_model_base_fingerprint = None
     MongrelKVHydrationResult = Any
@@ -999,6 +999,34 @@ def _infer_model_dtype_name_pure(model: Any) -> str:
     return "float32"
 
 
+def _validate_hybrid_kv_wire(
+    raw: bytes,
+    kv_type: Any,
+    shape: tuple[int, int, int],
+    *,
+    target_dtype: str = "float32",
+) -> None:
+    """Validate MHSP/CHSP wire KV framing & scales without materializing full FP32 arrays."""
+    validate_hybrid_kv_bytes(raw, kv_type, shape)
+    if target_dtype == "float16" and int(kv_type) == 1:
+        n_pos, n_kv_heads, head_dim = shape
+        n_blocks = n_pos * n_kv_heads * (head_dim // 32)
+        buf = np.frombuffer(raw, dtype=np.uint8).reshape(n_blocks, 34)
+        scales_f32 = (
+            np.ascontiguousarray(buf[:, :2])
+            .view("<f2")
+            .reshape(-1)
+            .astype(np.float32)
+        )
+        risky = np.abs(scales_f32) > (65504.0 / 128.0)
+        if np.any(risky):
+            q_risky = buf[risky, 2:].view(np.int8).astype(np.float32)
+            if float(np.max(np.abs(q_risky) * np.abs(scales_f32[risky, None]))) > 65504.0:
+                raise MongrelKVCompatibilityError(
+                    "Casting MongrelKV tensor to float16 would overflow to inf"
+                )
+
+
 def _check_finite_numpy(arr: np.ndarray, *, target_dtype: str = "float32") -> None:
     if not bool(np.all(np.isfinite(arr))):
         raise MongrelKVCompatibilityError("MongrelKV tensor contains non-finite value")
@@ -1457,8 +1485,9 @@ def validate_rapid_mongrelkv_compatibility(
                 )
             if lid in populated_set:
                 raise MongrelKVCompatibilityError(f"Duplicate MKKV layer_id {lid}")
-            _check_finite_numpy(lv.k, target_dtype=target_dtype)
-            _check_finite_numpy(lv.v, target_dtype=target_dtype)
+            if target_dtype == "float16":
+                _check_finite_numpy(lv.k, target_dtype=target_dtype)
+                _check_finite_numpy(lv.v, target_dtype=target_dtype)
             if model_layers is not None:
                 ml = model_layers[lid]
                 kind = _classify_model_layer_for_mkkv(ml)
@@ -1657,14 +1686,18 @@ def validate_rapid_mongrelkv_compatibility(
                     raise MongrelKVCompatibilityError(
                         f"MHSP QSA layer {lid} is missing required K/V payload"
                     )
-                k_f32 = decode_hybrid_kv_tensor(
-                    layer.k_bytes, hdr.kv_type, (n_pos, hdr.n_kv_heads, hdr.head_dim)
+                _validate_hybrid_kv_wire(
+                    layer.k_bytes,
+                    hdr.kv_type,
+                    (n_pos, hdr.n_kv_heads, hdr.head_dim),
+                    target_dtype=target_dtype,
                 )
-                v_f32 = decode_hybrid_kv_tensor(
-                    layer.v_bytes, hdr.kv_type, (n_pos, hdr.n_kv_heads, hdr.head_dim)
+                _validate_hybrid_kv_wire(
+                    layer.v_bytes,
+                    hdr.kv_type,
+                    (n_pos, hdr.n_kv_heads, hdr.head_dim),
+                    target_dtype=target_dtype,
                 )
-                _check_finite_numpy(k_f32, target_dtype=target_dtype)
-                _check_finite_numpy(v_f32, target_dtype=target_dtype)
             elif ltype == MHSP_LAYER_TYPE_GDN:
                 lin = getattr(ml, "linear_attn", None)
                 if lin is None:
@@ -1811,14 +1844,18 @@ def validate_rapid_mongrelkv_compatibility(
                 raise MongrelKVCompatibilityError(
                     f"CHSP attention layer {idx} is missing required K/V payload"
                 )
-            k_f32 = decode_hybrid_kv_tensor(
-                alayer.k_bytes, hdr.kv_type, (n_pos, hdr.n_kv_heads, hdr.head_dim)
+            _validate_hybrid_kv_wire(
+                alayer.k_bytes,
+                hdr.kv_type,
+                (n_pos, hdr.n_kv_heads, hdr.head_dim),
+                target_dtype=target_dtype,
             )
-            v_f32 = decode_hybrid_kv_tensor(
-                alayer.v_bytes, hdr.kv_type, (n_pos, hdr.n_kv_heads, hdr.head_dim)
+            _validate_hybrid_kv_wire(
+                alayer.v_bytes,
+                hdr.kv_type,
+                (n_pos, hdr.n_kv_heads, hdr.head_dim),
+                target_dtype=target_dtype,
             )
-            _check_finite_numpy(k_f32, target_dtype=target_dtype)
-            _check_finite_numpy(v_f32, target_dtype=target_dtype)
         _check_finite_numpy(page.last_hidden, target_dtype="float32")
         return
 
@@ -2355,11 +2392,18 @@ def extract_rapid_mhsp_page(
                 _check_finite_numpy(blk_v)
                 ring = np.zeros((MHSP_INDEXER_RING_ENTRIES, idx_hd), dtype=np.float32)
                 ring_start = max(0, n_pos - MHSP_INDEXER_RING_ENTRIES)
-                for p in range(ring_start, n_pos):
-                    ring[p & (MHSP_INDEXER_RING_ENTRIES - 1)] = raw_k[p]
-                pooled = np.zeros((n_pool, idx_hd), dtype=np.float32)
-                for blk in range(n_pool):
-                    pooled[blk] = blk_v[(blk + 1) * pool_stride - 1]
+                if n_pos > ring_start:
+                    ring_idx = np.arange(ring_start, n_pos) & (
+                        MHSP_INDEXER_RING_ENTRIES - 1
+                    )
+                    ring[ring_idx] = raw_k[ring_start:n_pos]
+                if n_pool > 0:
+                    pooled = np.ascontiguousarray(
+                        blk_v[pool_stride - 1 : n_pool * pool_stride : pool_stride],
+                        dtype=np.float32,
+                    )
+                else:
+                    pooled = np.zeros((0, idx_hd), dtype=np.float32)
                 indexer_state = Qwen4IndexerState(ring=ring, pooled_keys=pooled)
                 presence |= MHSP_PRESENCE_INDEXER
             layer_states.append(
