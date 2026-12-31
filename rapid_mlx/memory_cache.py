@@ -2394,6 +2394,16 @@ class MemoryAwarePrefixCache:
         # extension of P, so bisect gives O(log N) range scans instead of O(N).
         self._sorted_keys: list[tuple[int, ...]] = []
 
+        # Salted RAM-only namespaces (I4): isolated per cryptographic cache_salt
+        # (e.g. pure-GQA MongrelKV). Never enter _entries, _sorted_keys,
+        # _radix_index, or _disk_tier; share _max_memory via _current_memory.
+        self._salted_entries: dict[
+            str, OrderedDict[tuple[int, ...], _CacheEntry]
+        ] = {}
+        self._salted_sorted_keys: dict[str, list[tuple[int, ...]]] = {}
+        self._salted_lru: OrderedDict[tuple[str, tuple[int, ...]], int] = OrderedDict()
+        self._salted_memory = 0
+
         # R15-P1 radix-tree prefix-cache index. When set, ``fetch`` uses
         # the radix's O(prefix_len) walk instead of bisect+LCP scan for
         # exact / prefix matches; supersequence and LCP fallbacks still
@@ -2478,7 +2488,11 @@ class MemoryAwarePrefixCache:
         return cache
 
     def fetch(
-        self, tokens: list[int], *, restore: bool = True
+        self,
+        tokens: list[int],
+        *,
+        restore: bool = True,
+        cache_salt: str | None = None,
     ) -> tuple[list[Any] | None, list[int]]:
         """
         Find cached KV state for the given tokens.
@@ -2487,18 +2501,23 @@ class MemoryAwarePrefixCache:
         matches, and longest-common-prefix (LCP) matches.  Uses a sorted key
         index for O(log N) lookup instead of scanning all entries.
 
-        Returns the cached KV state directly (no copy) since MLX arrays
-        are immutable and safe to share.
+        When ``cache_salt`` is provided, lookups operate strictly inside that
+        isolated RAM-only salted namespace (never touching standard entries or
+        disk spill tiers).
 
         Args:
             tokens: Input token sequence.
             restore: Whether an entry on disk may be loaded into memory.
+            cache_salt: Optional cryptographic namespace salt for strict isolation.
 
         Returns:
             Tuple of (cache, remaining_tokens):
             - cache: Cached KV state if found, None otherwise
             - remaining_tokens: Tokens that still need processing
         """
+        if cache_salt is not None:
+            return self._fetch_salted(cache_salt, tokens)
+
         if not tokens:
             self._stats.misses += 1
             self._last_match_type = "miss"
@@ -3057,6 +3076,7 @@ class MemoryAwarePrefixCache:
         *,
         message_boundary: bool = False,
         cache_persist: bool = True,
+        cache_salt: str | None = None,
         _disk_record=None,
     ) -> bool:
         """
@@ -3076,6 +3096,9 @@ class MemoryAwarePrefixCache:
                 that future requests will actually match).
             cache_persist: False keeps this entry in RAM only. A later
                 duplicate store cannot re-enable persistence for that entry.
+            cache_salt: Optional cryptographic isolation salt. Stores strictly
+                inside a RAM-only isolated namespace (never enters standard
+                entries or disk tiers).
             message_boundary: Mark an exact conversational boundary. These
                 entries are preferred by deadline-limited disk persistence
                 because non-trimmable hybrid caches can only resume them at
@@ -3084,6 +3107,9 @@ class MemoryAwarePrefixCache:
         Returns:
             True if stored successfully, False if rejected.
         """
+        if cache_salt is not None:
+            return self._store_salted(cache_salt, tokens, cache)
+
         if not tokens or not cache:
             return False
 
@@ -3341,6 +3367,181 @@ class MemoryAwarePrefixCache:
                 freed += size
         self._current_memory -= freed
 
+    def _evict_oldest_salted_locked(self) -> bool:
+        """Evict the oldest salted entry under self._lock (RAM-only, never spills)."""
+        if not self._salted_lru:
+            return False
+        (salt, key), mem = self._salted_lru.popitem(last=False)
+        bucket = self._salted_entries.get(salt)
+        if bucket is not None:
+            bucket.pop(key, None)
+            if not bucket:
+                self._salted_entries.pop(salt, None)
+        skeys = self._salted_sorted_keys.get(salt)
+        if skeys is not None:
+            pos = bisect.bisect_left(skeys, key)
+            if pos < len(skeys) and skeys[pos] == key:
+                skeys.pop(pos)
+            if not skeys:
+                self._salted_sorted_keys.pop(salt, None)
+        self._salted_memory = max(0, self._salted_memory - mem)
+        self._current_memory = max(0, self._current_memory - mem)
+        self._stats.evictions += 1
+        return True
+
+    def _fetch_salted(
+        self, cache_salt: str, tokens: list[int]
+    ) -> tuple[list[Any] | None, list[int]]:
+        """Lookup strictly within an isolated RAM-only salted namespace (I4)."""
+        if not isinstance(cache_salt, str) or not cache_salt or not tokens:
+            self._last_match_type = "miss"
+            return None, list(tokens)
+        tokens_key = tuple(tokens)
+        with self._lock:
+            bucket = self._salted_entries.get(cache_salt)
+            skeys = self._salted_sorted_keys.get(cache_salt)
+            if not bucket or not skeys:
+                self._last_match_type = "miss"
+                return None, list(tokens)
+
+            # 1. Exact match
+            exact = bucket.get(tokens_key)
+            if exact is not None:
+                bucket.move_to_end(tokens_key)
+                self._salted_lru.move_to_end((cache_salt, tokens_key))
+                self._last_match_type = "exact"
+                return copy.deepcopy(exact.cache), []
+
+            # 2. Longest strict prefix + trimmable supersequence / LCP within this salt.
+            best_entry: _CacheEntry | None = None
+            best_matched = 0
+            best_key: tuple[int, ...] | None = None
+            best_kind = "miss"
+            idx = bisect.bisect_left(skeys, tokens_key)
+
+            for i in range(idx - 1, -1, -1):
+                ckey = skeys[i]
+                clen = len(ckey)
+                if clen < len(tokens_key) and tokens_key[:clen] == ckey:
+                    if clen > best_matched:
+                        best_entry = bucket[ckey]
+                        best_matched = clen
+                        best_key = ckey
+                        best_kind = "prefix"
+                    break
+                if ckey[0] != tokens_key[0]:
+                    break
+
+            for neighbor_idx in (idx - 1, idx):
+                if 0 <= neighbor_idx < len(skeys):
+                    ckey = skeys[neighbor_idx]
+                    ent = bucket[ckey]
+                    if ent.non_trimmable:
+                        continue
+                    lcp = 0
+                    limit = min(len(tokens_key), len(ckey))
+                    while lcp < limit and tokens_key[lcp] == ckey[lcp]:
+                        lcp += 1
+                    if lcp > best_matched:
+                        best_entry = ent
+                        best_matched = lcp
+                        best_key = ckey
+                        best_kind = (
+                            "supersequence" if lcp == len(tokens_key) else "lcp"
+                        )
+
+            if best_entry is None or best_key is None or best_matched <= 0:
+                self._last_match_type = "miss"
+                return None, list(tokens)
+
+            bucket.move_to_end(best_key)
+            self._salted_lru.move_to_end((cache_salt, best_key))
+            out_cache = copy.deepcopy(best_entry.cache)
+            stored_len = len(best_key)
+            if best_matched < stored_len:
+                trim_n = stored_len - best_matched
+                for layer in out_cache:
+                    trim_fn = getattr(layer, "trim", None)
+                    if not callable(trim_fn):
+                        self._last_match_type = "miss"
+                        return None, list(tokens)
+                    trim_fn(trim_n)
+            self._last_match_type = best_kind
+            return out_cache, list(tokens[best_matched:])
+
+    def _store_salted(
+        self, cache_salt: str, tokens: list[int], cache: list[Any]
+    ) -> bool:
+        """Store a pure-GQA trimmable cache strictly inside a RAM-only salted namespace (I4)."""
+        if (
+            not isinstance(cache_salt, str)
+            or not cache_salt
+            or not tokens
+            or not cache
+            or _cache_has_non_trimmable(cache)
+        ):
+            return False
+        trimmed = _trim_to_offset(copy.deepcopy(cache))
+        # Ensure stored cache length covers len(tokens); clamp tokens if needed
+        # (standard decode leaves the final sampled token un-fed in cache).
+        cache_offsets = [
+            int(getattr(layer, "offset", 0))
+            for layer in trimmed
+            if hasattr(layer, "offset")
+        ]
+        if not cache_offsets:
+            return False
+        min_off = min(cache_offsets)
+        if min_off <= 0:
+            return False
+        eff_tokens = list(tokens[:min_off])
+        if not eff_tokens:
+            return False
+        tokens_key = tuple(eff_tokens)
+        entry_mem = max(1, int(estimate_kv_cache_memory(trimmed)))
+        if entry_mem > self._max_memory:
+            return False
+
+        with self._lock:
+            bucket = self._salted_entries.setdefault(cache_salt, OrderedDict())
+            skeys = self._salted_sorted_keys.setdefault(cache_salt, [])
+            prev = bucket.pop(tokens_key, None)
+            if prev is not None:
+                prev_mem = self._salted_lru.pop((cache_salt, tokens_key), prev.memory_bytes)
+                self._salted_memory = max(0, self._salted_memory - prev_mem)
+                self._current_memory = max(0, self._current_memory - prev_mem)
+            else:
+                bisect.insort(skeys, tokens_key)
+
+            while self._current_memory + entry_mem > self._max_memory:
+                if self._evict_oldest_salted_locked():
+                    continue
+                if self._evict_lru(spill=False):
+                    continue
+                break
+            if self._current_memory + entry_mem > self._max_memory:
+                pos = bisect.bisect_left(skeys, tokens_key)
+                if pos < len(skeys) and skeys[pos] == tokens_key:
+                    skeys.pop(pos)
+                if not bucket:
+                    self._salted_entries.pop(cache_salt, None)
+                if not skeys:
+                    self._salted_sorted_keys.pop(cache_salt, None)
+                return False
+
+            entry = _CacheEntry(
+                tokens=tokens_key,
+                cache=trimmed,
+                memory_bytes=entry_mem,
+                cache_persist=False,
+                non_trimmable=False,
+            )
+            bucket[tokens_key] = entry
+            self._salted_lru[(cache_salt, tokens_key)] = entry_mem
+            self._salted_memory += entry_mem
+            self._current_memory += entry_mem
+            return True
+
     def _evict_lru(self, *, spill: bool = False, keep: int = 0) -> bool:
         """Evict the least recently used entry.
 
@@ -3351,6 +3552,8 @@ class MemoryAwarePrefixCache:
         if not spill and self._disk_tier is not None:
             self._disk_tier.drop_queued()
         if len(self._entries) <= keep:
+            if keep == 0 and self._salted_lru:
+                return self._evict_oldest_salted_locked()
             return False
 
         # Peek the oldest key.
@@ -3586,6 +3789,10 @@ class MemoryAwarePrefixCache:
                 tier.drop_queued()
             self._entries.clear()
             self._sorted_keys.clear()
+            self._salted_entries.clear()
+            self._salted_sorted_keys.clear()
+            self._salted_lru.clear()
+            self._salted_memory = 0
             if self._radix_index is not None:
                 try:
                     self._radix_index.clear()
@@ -3638,6 +3845,7 @@ class MemoryAwarePrefixCache:
             out["non_trimmable_entries"] = sum(
                 1 for e in self._entries.values() if e.non_trimmable
             )
+            out["salted_entries"] = len(self._salted_lru)
         if self._radix_index is not None:
             try:
                 out["radix"] = self._radix_index.stats()

@@ -1924,6 +1924,12 @@ class BatchedEngine(BaseEngine):
                 input_ids = mx.array([tokens])
                 out = self._model(input_ids)
                 mx.eval(out)
+                try:
+                    from ..mongrelkv import warmup_mongrelkv_mlx
+
+                    warmup_mongrelkv_mlx()
+                except Exception:
+                    pass
 
             if (
                 engine_core is not None

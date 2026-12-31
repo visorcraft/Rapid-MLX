@@ -299,13 +299,11 @@ def _skip_prefix_cache(request: Request) -> bool:
     scoring = getattr(
         getattr(request, "sampling_params", None), "prompt_logprobs", None
     )
+    mk = getattr(request, "mongrel_kv", None)
+    skip_mk = mk is not None and not bool(getattr(mk, "is_pure_gqa", False))
     # Only an actual scoring result opts out of cache storage. Optional
     # attributes on request adapters must not bypass the guarded store path.
-    return (
-        isinstance(scoring, PromptLogprobs)
-        or _pflash_compressed(request)
-        or getattr(request, "mongrel_kv", None) is not None
-    )
+    return isinstance(scoring, PromptLogprobs) or _pflash_compressed(request) or skip_mk
 
 
 def _pflash_compressed(request: Request) -> bool:
@@ -5920,6 +5918,32 @@ class Scheduler:
             ):
                 return
 
+            if request.mongrel_kv is not None:
+                if not self._mongrel_kv_is_pure_gqa(request):
+                    return
+                mk_salt = request.mongrel_kv_cache_salt or getattr(
+                    request.mongrel_kv, "cache_salt", None
+                )
+                if not mk_salt:
+                    return
+                prompt_tokens = self._mongrel_kv_cache_tokens(request)
+                _t0 = _time.monotonic()
+                stored = self.memory_aware_cache.store(
+                    prompt_tokens,
+                    extracted_cache,
+                    evict_prefixes=False,
+                    cache_salt=mk_salt,
+                    cache_persist=False,
+                )
+                _dt = _time.monotonic() - _t0
+                if stored:
+                    logger.info(
+                        f"[prompt_cache_save] request={request_id[:12]} "
+                        f"salted_prompt_tokens={len(prompt_tokens)} "
+                        f"store_time={_dt:.3f}s"
+                    )
+                return
+
             prompt_tokens = list(request.prompt_token_ids)
             _t0 = _time.monotonic()
             # evict_prefixes=False: keep mid-prefill boundary entries so
@@ -6410,7 +6434,7 @@ class Scheduler:
             # condition would short-circuit anyway, but a future change
             # touching prefix_boundary must not silently start poisoning
             # the trie.
-            if _skip_prefix_cache(request):
+            if _skip_prefix_cache(request) or request.mongrel_kv is not None:
                 continue
             prefix_boundary = getattr(
                 request,
@@ -9308,17 +9332,57 @@ class Scheduler:
                 )
             from .mongrelkv import hydrate_rapid_prompt_cache
 
-            hydrated_cache, remaining, cached_tokens, _summary = (
-                hydrate_rapid_prompt_cache(
-                    self.model,
-                    request.prompt_token_ids,
-                    request.mongrel_kv,
+            is_pure_gqa = self._mongrel_kv_is_pure_gqa(request)
+            salted_cached = None
+            salted_matched = 0
+            pos_offset = int(request.mongrel_kv.pos_offset)
+            page_n = int(request.mongrel_kv.injected_tokens)
+            if is_pure_gqa and self.memory_aware_cache is not None:
+                mk_salt = request.mongrel_kv_cache_salt or getattr(
+                    request.mongrel_kv, "cache_salt", None
                 )
-            )
-            request.cache_hit_type = "miss"
-            request.prompt_cache = hydrated_cache
-            request.cached_tokens = cached_tokens
-            request.remaining_tokens = remaining
+                if mk_salt:
+                    cache_tokens = self._mongrel_kv_cache_tokens(request)
+                    salted_cached, rem_tokens = self.memory_aware_cache.fetch(
+                        cache_tokens, restore=False, cache_salt=mk_salt
+                    )
+                    if salted_cached is not None:
+                        salted_matched = len(cache_tokens) - len(rem_tokens)
+
+            if salted_cached is not None and salted_matched >= pos_offset + page_n:
+                matched_suffix = salted_matched - pos_offset - page_n
+                rem_prompt = list(
+                    request.prompt_token_ids[pos_offset + matched_suffix :]
+                )
+                cached_tokens = salted_matched
+                if len(rem_prompt) == 0 and cached_tokens > 0:
+                    for layer in salted_cached:
+                        layer.trim(1)
+                    cached_tokens -= 1
+                    rem_prompt = list(request.prompt_token_ids[-1:])
+                request.cache_hit_type = "hit"
+                request.prompt_cache = salted_cached
+                request.cached_tokens = cached_tokens
+                request.remaining_tokens = rem_prompt
+            else:
+                hydrated_cache, remaining, cached_tokens, _summary = (
+                    hydrate_rapid_prompt_cache(
+                        self.model,
+                        request.prompt_token_ids,
+                        request.mongrel_kv,
+                        prompt_cache=(
+                            salted_cached
+                            if (salted_cached is not None and salted_matched > 0)
+                            else None
+                        ),
+                    )
+                )
+                request.cache_hit_type = (
+                    "prefix" if (salted_cached is not None and salted_matched > 0) else "miss"
+                )
+                request.prompt_cache = hydrated_cache
+                request.cached_tokens = cached_tokens
+                request.remaining_tokens = remaining
         elif pflash_compressed or request.sampling_params.prompt_logprobs is not None:
             request.cache_hit_type = "miss"
             request.remaining_tokens = request.prompt_token_ids
@@ -10262,7 +10326,12 @@ class Scheduler:
         request.shared_prefix_snapshot_at = 0
         store: Any = getattr(self, "memory_aware_cache", None)
         prompt = request.prompt_token_ids or []
-        if store is None or _skip_prefix_cache(request) or pending <= 1:
+        if (
+            store is None
+            or _skip_prefix_cache(request)
+            or request.mongrel_kv is not None
+            or pending <= 1
+        ):
             return None
         cached = int(request.cached_tokens or 0)
         shared = min(store.shared_prefix_length(prompt), len(prompt) - 1)
@@ -11546,11 +11615,11 @@ class Scheduler:
             == "shortest_validated_tail"
             and getattr(self, "_shortest_tail_runtime_supported", None) is not False
         )
-        active_has_mongrel_kv = any(
-            getattr(r, "mongrel_kv", None) is not None for r in self.running.values()
+        active_has_solo_mongrel_kv = any(
+            self._mongrel_kv_requires_solo(r) for r in self.running.values()
         )
         while self.waiting and len(self.running) < self._max_running_sequences():
-            if active_has_mongrel_kv:
+            if active_has_solo_mongrel_kv:
                 break
             if shortest_tail:
                 if self._shortest_tail_admission_capacity() <= 0:
@@ -11567,9 +11636,9 @@ class Scheduler:
                 request = popped
                 selection_forced = False
 
-            # Keep MongrelKV requests strictly solo so sparse/hybrid caches never
-            # share a live BatchGenerator with standard text rows, parked prefills, or other pages.
-            if request.mongrel_kv is not None and (
+            # Keep ONLY sparse SWA / hybrid MHSP/CHSP MongrelKV requests solo;
+            # complete pure-GQA MKKV batches concurrently (I5).
+            if self._mongrel_kv_requires_solo(request) and (
                 len(scheduled) > 0
                 or self.running
                 or bool(self._parked_prefill_rows())
@@ -12056,8 +12125,8 @@ class Scheduler:
                 uid = uids[0]
                 if request.mongrel_kv is None:
                     self._seed_hybrid_checkpoints(uid, cache_to_use)
-                else:
-                    active_has_mongrel_kv = True
+                elif self._mongrel_kv_requires_solo(request):
+                    active_has_solo_mongrel_kv = True
                 if shortest_tail:
                     self._commit_waiting_selection(request, selection_forced)
                 self.request_id_to_uid[request.request_id] = uid
@@ -12820,6 +12889,43 @@ class Scheduler:
                 pass
             logger.warning("[kv_checkpoint] enforce_disk_cap failed: %r", _evict_err)
 
+    def _mongrel_kv_is_pure_gqa(self, request: Request) -> bool:
+        mk = getattr(request, "mongrel_kv", None)
+        if mk is None:
+            return False
+        flag = getattr(mk, "is_pure_gqa", None)
+        if isinstance(flag, bool):
+            return flag
+        model = getattr(self, "model", None)
+        if model is None:
+            return False
+        from .mongrelkv import is_complete_pure_gqa_mongrelkv
+
+        return is_complete_pure_gqa_mongrelkv(model, getattr(mk, "page", None))
+
+    def _mongrel_kv_requires_solo(self, request: Request) -> bool:
+        return getattr(request, "mongrel_kv", None) is not None and not (
+            self._mongrel_kv_is_pure_gqa(request)
+        )
+
+    @staticmethod
+    def _mongrel_kv_cache_tokens(
+        request: Request, output_tokens: list[int] | tuple[int, ...] | None = None
+    ) -> list[int]:
+        mk = getattr(request, "mongrel_kv", None)
+        prompt_tokens = list(request.prompt_token_ids or ())
+        if mk is None:
+            return prompt_tokens + (list(output_tokens) if output_tokens else [])
+        pos_offset = int(mk.pos_offset)
+        page_n = int(mk.injected_tokens)
+        extra = list(output_tokens) if output_tokens else []
+        return (
+            prompt_tokens[:pos_offset]
+            + [0] * page_n
+            + prompt_tokens[pos_offset:]
+            + extra
+        )
+
     def _cleanup_finished(self, finished_ids: set[str]) -> None:
         """Clean up finished requests and store caches for reuse."""
         if finished_ids:
@@ -12839,7 +12945,7 @@ class Scheduler:
                 and request.prompt_token_ids
                 and not pflash_skip_store
             ):
-                if self.block_aware_cache is not None:
+                if self.block_aware_cache is not None and request.mongrel_kv is None:
                     # Store in paged cache
                     # Key includes both prompt and output tokens for multi-turn chat caching
                     stored_table = None
@@ -12890,9 +12996,18 @@ class Scheduler:
                         )
                     ):
                         try:
-                            full_token_sequence = list(request.prompt_token_ids) + list(
-                                request.output_token_ids
-                            )
+                            if request.mongrel_kv is not None:
+                                full_token_sequence = self._mongrel_kv_cache_tokens(
+                                    request, request.output_token_ids
+                                )
+                                mk_salt = request.mongrel_kv_cache_salt or getattr(
+                                    request.mongrel_kv, "cache_salt", None
+                                )
+                            else:
+                                full_token_sequence = list(request.prompt_token_ids) + list(
+                                    request.output_token_ids
+                                )
+                                mk_salt = None
                             import time as _time
 
                             _store_t0 = _time.monotonic()
@@ -12900,6 +13015,7 @@ class Scheduler:
                                 full_token_sequence,
                                 request._extracted_cache,
                                 evict_prefixes=False,
+                                cache_salt=mk_salt,
                                 **_cache_persist_kwargs(request),
                             )
                             self._touch_boundary_entry(request)
@@ -12932,7 +13048,7 @@ class Scheduler:
                                 f"Failed to store memory-aware cache for {request_id}: {e}"
                             )
 
-                elif self.prefix_cache is not None:
+                elif self.prefix_cache is not None and request.mongrel_kv is None:
                     # Store in legacy prefix cache
                     # Key includes both prompt and output tokens for multi-turn chat caching
                     # The next turn's prompt will include the previous response

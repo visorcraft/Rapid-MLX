@@ -717,7 +717,10 @@ class TestRapidMLXMongrelKV(unittest.TestCase):
             cache_orig3, _, _, _ = rapid_mk.hydrate_rapid_prompt_cache(
                 model, [1, 2, 3, 4, 5, 6], prep_orig3
             )
-            k_raw_l5 = np.transpose(prep_orig3.page.layers[0].k, (1, 0, 2))[None, ...]
+            k_raw_l5 = np.transpose(
+                parse_mkkv((page_dir / "bolt_orig3.mkkv").read_bytes()).layers[0].k,
+                (1, 0, 2),
+            )[None, ...]
             k_inj_l5 = np.asarray(cache_orig3[5].keys[:, :, 3:6, :], dtype=np.float32)
             self.assertLess(float(np.max(np.abs(k_inj_l5 - k_raw_l5))), 1e-6)
 
@@ -725,6 +728,19 @@ class TestRapidMLXMongrelKV(unittest.TestCase):
             # AND live-batch solo isolation against self.running!
             # Compatibility shim for mlx-lm snapshots that split deepseek_v32 into a package
             # before rapid_mlx/patches/deepseek_v32_indexer_gate.py adapts to the sub-modules.
+            from mlx_lm.models import deepseek_v32 as _dsv32
+            from mlx_lm.models import qwen3_5 as _q35
+
+            if hasattr(_dsv32, "layers") and not hasattr(
+                _dsv32, "DeepseekV32Attention"
+            ):
+                _dsv32.DeepseekV32Attention = _dsv32.layers.DeepseekV32Attention
+                _dsv32.DeepseekV32DecoderLayer = _dsv32.layers.DeepseekV32DecoderLayer
+                _dsv32.Indexer = _dsv32.layers.Indexer
+                _dsv32.DeepseekV32Model = _dsv32.model.DeepseekV32Model
+            if hasattr(_q35, "model") and not hasattr(_q35, "TextModel"):
+                _q35.TextModel = _q35.Model
+
             from mlx_lm.models import deepseek_v32 as _dsv32
             from mlx_lm.models import qwen3_5 as _q35
 
@@ -2975,6 +2991,545 @@ class TestRapidMLXMongrelKV(unittest.TestCase):
                     loaded24 = _load_mongrelkv_page_compat(p24.name, allowed_dir=tp)
                     with self.assertRaises(MongrelKVCompatibilityError):
                         validate_rapid_mongrelkv_compatibility(model, loaded24, pos_offset=0)
+
+    def test_wave3_i3_temporal_window_and_batched_extract_eval(self) -> None:
+        """I3: temporal [valid_from_ts, valid_to_ts] enforcement + single batched mx.eval in extract_*."""
+        import json
+        import time as _time
+        from unittest import mock
+
+        from fastapi import HTTPException
+        from mlx_lm.models import llama as llama_mod
+        from mlx_lm.models.cache import make_prompt_cache
+        from mongrelkv import KvQuantKind, parse_mkkv
+
+        from rapid_mlx import mongrelkv as rapid_mk
+        from rapid_mlx.api.models import MongrelKVRequestOptions
+
+        mx.random.seed(15)
+        cfg = llama_mod.ModelArgs(
+            model_type="llama",
+            hidden_size=64,
+            num_hidden_layers=4,
+            intermediate_size=128,
+            num_attention_heads=4,
+            rms_norm_eps=1e-5,
+            vocab_size=128,
+            head_dim=32,
+            num_key_value_heads=2,
+        )
+        model = llama_mod.Model(cfg)
+        pc = make_prompt_cache(model)
+        _ = model(mx.array([[1, 2, 3, 4]], dtype=mx.int32), cache=pc)
+        mx.eval([c.state for c in pc])
+
+        # 1. Batched extract mx.eval (1 call total across 4 layers).
+        orig_eval = mx.eval
+        eval_calls = 0
+
+        def _count_eval(*args, **kwargs):
+            nonlocal eval_calls
+            eval_calls += 1
+            return orig_eval(*args, **kwargs)
+
+        with mock.patch.object(mx, "eval", side_effect=_count_eval):
+            blob = rapid_mk.extract_rapid_mkkv_page(
+                model, pc, scope="generic_global", quant=KvQuantKind.INT8_G32
+            )
+        self.assertEqual(eval_calls, 1)
+        self.assertEqual(len(parse_mkkv(blob).layers), 4)
+
+        # 2. Temporal window [valid_from_ts, valid_to_ts] enforcement (including on cache hit!).
+        now = int(_time.time())
+        base_man = {
+            "memory_id": 1,
+            "revision_id": 1,
+            "parent_id": None,
+            "lineage_id": 1,
+            "principal_scope": [0, 0],
+            "policy_generation": 0,
+            "transaction_generation": 0,
+            "valid_from_ts": now - 60,
+            "valid_to_ts": now + 60,
+            "content_hash": "",
+            "source_byte_ranges": [],
+            "tokenizer_fingerprint": "",
+            "token_ids": [],
+            "byte_token_map": [],
+            "embedder_fingerprint": "",
+            "representation_kind": "mongrel_kv",
+            "model_fingerprint": "",
+            "adapter_fingerprint": None,
+            "layer_set": [0, 1, 2, 3],
+            "shape": [4, 4, 2],
+            "dtype": "mixed_v2",
+            "quantization": "mixed_v2",
+            "position_contract": "",
+            "payload_reference": "",
+            "checksum": "",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            (tp / "ok.mkkv").write_bytes(blob)
+            (tp / "ok.manifest.json").write_text(json.dumps(base_man))
+            cache = rapid_mk.MongrelKVPageCache(immutable_page_cache=False)
+            prep = rapid_mk.prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="ok.mkkv"),
+                allowed_dir=tp,
+                model=model,
+                model_key="llama-ts",
+                page_cache=cache,
+            )
+            self.assertTrue(prep.is_pure_gqa)
+            # Expired explicit current_unix_ts fails even on digest cache hit!
+            with self.assertRaises(HTTPException):
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="ok.mkkv"),
+                    allowed_dir=tp,
+                    model=model,
+                    model_key="llama-ts",
+                    current_unix_ts=now + 120,
+                    page_cache=cache,
+                )
+            # Automatically fails expired manifest without explicit current_unix_ts.
+            (tp / "exp.mkkv").write_bytes(blob)
+            (tp / "exp.manifest.json").write_text(
+                json.dumps(dict(base_man, valid_to_ts=now - 5))
+            )
+            with self.assertRaises(HTTPException):
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="exp.mkkv"),
+                    allowed_dir=tp,
+                    model=model,
+                    model_key="llama-ts",
+                    page_cache=cache,
+                )
+
+    def test_wave3_i4_i5_pure_gqa_partial_overlap_salted_mem_cache_and_concurrency(
+        self,
+    ) -> None:
+        """I4/I5: pure-GQA partial-overlap slice-injection, salted memory_aware_cache isolation, and concurrent batching."""
+        import json
+
+        from mlx_lm.models import llama as llama_mod
+        from mlx_lm.models.cache import make_prompt_cache
+        from mongrelkv import KvQuantKind, encode_mkkv_v2
+
+        from rapid_mlx import mongrelkv as rapid_mk
+        from rapid_mlx.api.models import MongrelKVRequestOptions
+        from rapid_mlx.scheduler import Request, SamplingParams, Scheduler, SchedulerConfig
+
+        mx.random.seed(51)
+        cfg = llama_mod.ModelArgs(
+            model_type="llama",
+            hidden_size=64,
+            num_hidden_layers=2,
+            intermediate_size=128,
+            num_attention_heads=4,
+            rms_norm_eps=1e-5,
+            vocab_size=128,
+            head_dim=32,
+            num_key_value_heads=2,
+        )
+        model = llama_mod.Model(cfg)
+        n_tok = 8
+        rng = np.random.default_rng(77)
+        lmap = {
+            lid: (
+                rng.standard_normal((n_tok, 2, 32)).astype(np.float32) * 0.5,
+                rng.standard_normal((n_tok, 2, 32)).astype(np.float32) * 0.5,
+            )
+            for lid in (0, 1)
+        }
+        blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=n_tok,
+            layers_kv=lmap,
+            layer_quants={0: KvQuantKind.INT4_G32, 1: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        man = {
+            "memory_id": 1,
+            "revision_id": 1,
+            "parent_id": None,
+            "lineage_id": 1,
+            "principal_scope": [0, 0],
+            "policy_generation": 0,
+            "transaction_generation": 0,
+            "valid_from_ts": 0,
+            "valid_to_ts": 0,
+            "content_hash": "",
+            "source_byte_ranges": [],
+            "tokenizer_fingerprint": "",
+            "token_ids": [],
+            "byte_token_map": [],
+            "embedder_fingerprint": "",
+            "representation_kind": "mongrel_kv",
+            "model_fingerprint": "",
+            "adapter_fingerprint": None,
+            "layer_set": [0, 1],
+            "shape": [2, n_tok, 2],
+            "dtype": "mixed_v2",
+            "quantization": "mixed_v2",
+            "position_contract": "",
+            "payload_reference": "",
+            "checksum": "",
+            "captured_token_origin": 2,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            (tp / "gqa.mkkv").write_bytes(blob)
+            (tp / "gqa.manifest.json").write_text(json.dumps(man))
+            cache = rapid_mk.MongrelKVPageCache()
+            prep = rapid_mk.prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    page="gqa.mkkv", pos_offset=4, tenant_id="tenant-a"
+                ),
+                allowed_dir=tp,
+                model=model,
+                model_key="llama-gqa",
+                num_prompt_tokens=8,
+                page_cache=cache,
+            )
+            self.assertTrue(prep.is_pure_gqa)
+
+            # 1. Partial-overlap slice-injection with FP64 RoPE delta_pos (+2) matches full injection.
+            prompt_ids = [1, 2, 3, 4, 5, 6, 7, 8]
+            full_cache, _, _, _ = rapid_mk.hydrate_rapid_prompt_cache(
+                model, prompt_ids, prep, page_cache=cache
+            )
+            part_cache = make_prompt_cache(model)
+            for lid in (0, 1):
+                part_cache[lid].update_and_fetch(
+                    full_cache[lid].keys[:, :, :7, :],
+                    full_cache[lid].values[:, :, :7, :],
+                )
+            _, _, _, part_res = rapid_mk.hydrate_rapid_prompt_cache(
+                model, prompt_ids, prep, prompt_cache=part_cache, page_cache=cache
+            )
+            self.assertTrue(part_res.extra_metadata["partial_overlap"])
+            self.assertEqual(part_res.extra_metadata["source_token_start"], 3)
+            self.assertEqual(part_res.extra_metadata["delta_pos"], 2)
+            self.assertEqual(part_res.n_tokens, 5)
+            for lid in (0, 1):
+                self.assertEqual(part_cache[lid].offset, 12)
+                self.assertLess(
+                    float(
+                        mx.max(
+                            mx.abs(
+                                part_cache[lid].keys[:, :, :12, :]
+                                - full_cache[lid].keys[:, :, :12, :]
+                            )
+                        ).item()
+                    ),
+                    1e-6,
+                )
+
+            # 2. Concurrent batching (I5) + salted memory_aware_cache isolation (I4).
+            (tp / "gqa0.mkkv").write_bytes(blob)
+            prep_a = rapid_mk.prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    page="gqa0.mkkv", pos_offset=0, tenant_id="tenant-a"
+                ),
+                allowed_dir=tp,
+                model=model,
+                model_key="llama-gqa",
+                num_prompt_tokens=8,
+                page_cache=cache,
+            )
+            prep_b = rapid_mk.prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    page="gqa0.mkkv", pos_offset=0, tenant_id="tenant-b"
+                ),
+                allowed_dir=tp,
+                model=model,
+                model_key="llama-gqa",
+                num_prompt_tokens=8,
+                page_cache=cache,
+            )
+
+            class _FakeTok:
+                eos_token_id = 127
+                eos_token_ids = {127}
+
+                def encode(self, text: str) -> list[int]:
+                    return [1, 2, 3, 4, 5, 6, 7, 8]
+
+                def decode(self, ids: list[int], **_kwargs) -> str:
+                    return "ok"
+
+            from mlx_lm.models import deepseek_v32 as _dsv32
+            from mlx_lm.models import qwen3_5 as _q35
+
+            if hasattr(_dsv32, "layers") and not hasattr(
+                _dsv32, "DeepseekV32Attention"
+            ):
+                _dsv32.DeepseekV32Attention = _dsv32.layers.DeepseekV32Attention
+                _dsv32.DeepseekV32DecoderLayer = _dsv32.layers.DeepseekV32DecoderLayer
+                _dsv32.Indexer = _dsv32.layers.Indexer
+                _dsv32.DeepseekV32Model = _dsv32.model.DeepseekV32Model
+            if hasattr(_q35, "model") and not hasattr(_q35, "TextModel"):
+                _q35.TextModel = _q35.Model
+
+            sched_cfg = SchedulerConfig(
+                max_num_seqs=4,
+                use_memory_aware_cache=True,
+                use_paged_cache=False,
+                enable_prefix_cache=True,
+                prefix_cache_disk_gb=0,
+            )
+            scheduler = Scheduler(model, _FakeTok(), sched_cfg)
+            entries_before = len(scheduler.memory_aware_cache._entries)
+            # Two pure-GQA MongrelKV requests + standard request co-run concurrently!
+            std_req = Request(
+                request_id="std-conc",
+                prompt="std",
+                prompt_token_ids=[1, 2, 3, 4, 5, 6, 7, 8],
+                sampling_params=SamplingParams(max_tokens=4, temperature=0.0),
+            )
+            mk1 = Request(
+                request_id="mk-conc-1",
+                prompt="mk1",
+                prompt_token_ids=[1, 2, 3, 4, 5, 6, 7, 8],
+                sampling_params=SamplingParams(max_tokens=4, temperature=0.0),
+                mongrel_kv=prep_a,
+                mongrel_kv_cache_salt=prep_a.cache_salt,
+            )
+            mk2 = Request(
+                request_id="mk-conc-2",
+                prompt="mk2",
+                prompt_token_ids=[9, 10, 11, 12, 13, 14, 15, 16],
+                sampling_params=SamplingParams(max_tokens=4, temperature=0.0),
+                mongrel_kv=prep_b,
+                mongrel_kv_cache_salt=prep_b.cache_salt,
+            )
+            scheduler.add_request(std_req)
+            scheduler.add_request(mk1)
+            scheduler.add_request(mk2)
+            scheduler.step()
+            self.assertIn("std-conc", scheduler.running)
+            self.assertIn("mk-conc-1", scheduler.running)
+            self.assertIn("mk-conc-2", scheduler.running)
+            self.assertEqual(len(scheduler.running), 3)
+
+            for _ in range(16):
+                if not scheduler.running and not scheduler.waiting:
+                    break
+                scheduler.step()
+
+            # Salted memory_aware_cache stores stay strictly isolated from unsalted entries and cross-tenant salts!
+            self.assertGreater(
+                scheduler.memory_aware_cache.get_stats()["salted_entries"], 0
+            )
+            # Only std-conc (prompt-only + prompt+output) entered unsalted _entries;
+            # mk-conc-1 and mk-conc-2 stay 100% isolated in salted buckets!
+            self.assertLessEqual(
+                len(scheduler.memory_aware_cache._entries), entries_before + 2
+            )
+            self.assertFalse(
+                any(k[:2] == (9, 10) for k in scheduler.memory_aware_cache._entries),
+                "mk-conc-2 tokens must never enter unsalted _entries",
+            )
+            for k, ent in scheduler.memory_aware_cache._entries.items():
+                # Every unsalted entry for [1..8] must have offset == len(k), never +page.n_tokens!
+                self.assertEqual(ent.cache[0].offset, len(k))
+            mk1_hit = Request(
+                request_id="mk-hit-a",
+                prompt="mk1",
+                prompt_token_ids=[1, 2, 3, 4, 5, 6, 7, 8],
+                sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+                mongrel_kv=prep_a,
+                mongrel_kv_cache_salt=prep_a.cache_salt,
+            )
+            scheduler.add_request(mk1_hit)
+            self.assertEqual(mk1_hit.cache_hit_type, "hit")
+            # Same tenant-b with a new question [1..8] hits its own 8-token hydrated page prefix!
+            mk_b_newq = Request(
+                request_id="mk-b-newq",
+                prompt="mk1",
+                prompt_token_ids=[1, 2, 3, 4, 5, 6, 7, 8],
+                sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+                mongrel_kv=prep_b,
+                mongrel_kv_cache_salt=prep_b.cache_salt,
+            )
+            scheduler.add_request(mk_b_newq)
+            self.assertEqual(mk_b_newq.cache_hit_type, "hit")
+            self.assertEqual(mk_b_newq.cached_tokens, n_tok)
+            self.assertEqual(mk_b_newq.remaining_tokens, [1, 2, 3, 4, 5, 6, 7, 8])
+
+            # Different tenant-c with identical prompt MUST miss tenant-a/b's salted entries!
+            prep_c = rapid_mk.prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    page="gqa0.mkkv", pos_offset=0, tenant_id="tenant-c"
+                ),
+                allowed_dir=tp,
+                model=model,
+                model_key="llama-gqa",
+                num_prompt_tokens=8,
+                page_cache=cache,
+            )
+            mk_cross = Request(
+                request_id="mk-cross-c",
+                prompt="mk1",
+                prompt_token_ids=[1, 2, 3, 4, 5, 6, 7, 8],
+                sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+                mongrel_kv=prep_c,
+                mongrel_kv_cache_salt=prep_c.cache_salt,
+            )
+            scheduler.add_request(mk_cross)
+            self.assertEqual(mk_cross.cache_hit_type, "miss")
+
+    def test_wave3_i6_i7_f7_single_read_cache_gpu_dequant_and_generate_warmup(
+        self,
+    ) -> None:
+        """I6/I7/F7/Issue 11: single scope_id=8 read, zero-dequant metadata, TOCTOU cache, no trailing eval, warmup in generate_warmup."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import mongrelkv as canonical_mk
+        from fastapi import HTTPException
+        from mlx_lm.models import llama as llama_mod
+        from mongrelkv import KvQuantKind, compute_sha256_hex, encode_mkkv_v2, parse_mkkv
+
+        from rapid_mlx import mongrelkv as rapid_mk
+        from rapid_mlx.api.models import MongrelKVRequestOptions
+        from rapid_mlx.engine.batched import BatchedEngine
+
+        cfg = llama_mod.ModelArgs(
+            model_type="llama",
+            hidden_size=64,
+            num_hidden_layers=2,
+            intermediate_size=128,
+            num_attention_heads=4,
+            rms_norm_eps=1e-5,
+            vocab_size=128,
+            head_dim=32,
+            num_key_value_heads=2,
+        )
+        model = llama_mod.Model(cfg)
+        rng = np.random.default_rng(91)
+        lmap = {
+            lid: (
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.5,
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.5,
+            )
+            for lid in (0, 1)
+        }
+        blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv=lmap,
+            layer_quants={0: KvQuantKind.INT4_G32, 1: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+
+        # 1. generate_warmup() triggers warmup_mongrelkv_mlx() (Issue 11).
+        warmup_called = 0
+        orig_warmup = rapid_mk.warmup_mongrelkv_mlx
+
+        def _spy_warmup(*args, **kwargs):
+            nonlocal warmup_called
+            warmup_called += 1
+            return orig_warmup(*args, **kwargs)
+
+        eng = BatchedEngine.__new__(BatchedEngine)
+        eng._loaded = True
+        eng._model = model
+        eng._is_mllm = False
+        eng._engine = None
+        eng._tokenizer = SimpleNamespace(encode=lambda _s: [1, 2])
+        with mock.patch.object(rapid_mk, "warmup_mongrelkv_mlx", side_effect=_spy_warmup):
+            eng.generate_warmup()
+        self.assertEqual(warmup_called, 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            p = tp / "s8.mkkv"
+            p.write_bytes(blob)
+
+            # 2. Single disk read for scope_id=8 (eliminates double read!).
+            orig_read_leaf = canonical_mk.security._read_confined_leaf
+            leaf_reads = 0
+
+            def _count_leaf(dir_fd, leaf, *args, **kwargs):
+                nonlocal leaf_reads
+                if leaf == "s8.mkkv":
+                    leaf_reads += 1
+                return orig_read_leaf(dir_fd, leaf, *args, **kwargs)
+
+            with mock.patch.object(
+                canonical_mk.security, "_read_confined_leaf", side_effect=_count_leaf
+            ):
+                loaded = rapid_mk._load_mongrelkv_page_compat("s8.mkkv", allowed_dir=tp)
+            self.assertEqual(leaf_reads, 1)
+            self.assertEqual(loaded.page.scope, "generic_global")
+
+            # 3. Zero CPU FP32 dequant, digest + hydrated MLX cache hits, and NO trailing _eval_cache_arrays (F7).
+            cache = rapid_mk.MongrelKVPageCache(immutable_page_cache=False)
+            self.assertFalse(cache.immutable_page_cache)
+            with (
+                mock.patch.object(
+                    canonical_mk.mkkv,
+                    "dequantize_mkkv_tensor",
+                    side_effect=AssertionError("must not CPU-dequant MKKV"),
+                ),
+                mock.patch.object(
+                    rapid_mk,
+                    "_eval_cache_arrays",
+                    side_effect=AssertionError("must not run redundant trailing _eval_cache_arrays"),
+                ),
+            ):
+                prep1 = rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="s8.mkkv"),
+                    allowed_dir=tp,
+                    model=model,
+                    model_key="llama-gpu",
+                    page_cache=cache,
+                )
+                self.assertEqual(cache.stats["digest_misses"], 1)
+                pc1, _, _, _ = rapid_mk.hydrate_rapid_prompt_cache(
+                    model, [1, 2, 3], prep1, page_cache=cache
+                )
+                self.assertEqual(cache.stats["hydrated_misses"], 1)
+
+                prep2 = rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="s8.mkkv"),
+                    allowed_dir=tp,
+                    model=model,
+                    model_key="llama-gpu",
+                    page_cache=cache,
+                )
+                self.assertEqual(cache.stats["digest_hits"], 1)
+                pc2, _, _, _ = rapid_mk.hydrate_rapid_prompt_cache(
+                    model, [1, 2, 3], prep2, page_cache=cache
+                )
+                self.assertEqual(cache.stats["hydrated_hits"], 1)
+
+            ref_page = parse_mkkv(blob)
+            for layer in ref_page.layers:
+                got_k = np.asarray(pc1[layer.layer_id].keys[0, :, :4, :].astype(mx.float32))
+                got_v = np.asarray(pc2[layer.layer_id].values[0, :, :4, :].astype(mx.float32))
+                np.testing.assert_allclose(
+                    got_k, np.transpose(layer.k, (1, 0, 2)), atol=1e-5
+                )
+                np.testing.assert_allclose(
+                    got_v, np.transpose(layer.v, (1, 0, 2)), atol=1e-5
+                )
+
+            # 4. TOCTOU safety: tampering file immediately rejects under default immutable_page_cache=False.
+            bad = bytearray(blob)
+            bad[-1] ^= 0xFF
+            p.write_bytes(bytes(bad))
+            with self.assertRaises(HTTPException):
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        page="s8.mkkv", expected_sha256=compute_sha256_hex(blob)
+                    ),
+                    allowed_dir=tp,
+                    model=model,
+                    model_key="llama-gpu",
+                    page_cache=cache,
+                )
 
 
 if __name__ == "__main__":
