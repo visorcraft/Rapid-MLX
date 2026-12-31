@@ -222,7 +222,6 @@ class ServerConfig:
     gc_control: bool = True
     no_thinking: bool = False
     pin_system_prompt: bool = False
-    pinned_system_prompt_hash: str | None = None
     # Opt-in allowlisted directory for MongrelKV binary memory pages.
     # None disables disk page loading (fail closed).
     mongrel_kv_dir: str | None = None

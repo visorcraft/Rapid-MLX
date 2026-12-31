@@ -9,7 +9,6 @@ from the monolithic server module.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import inspect
 import json
 import logging
@@ -3820,84 +3819,11 @@ def _inject_json_instruction(messages: list, instruction: str) -> list:
     return messages
 
 
-def _maybe_pin_system_prompt(messages: list) -> None:
-    """Auto-pin system prompt prefix cache blocks on first request."""
-    cfg = get_config()
-
-    if not cfg.pin_system_prompt or cfg.engine is None:
-        return
-
-    system_content = None
-    for msg in messages:
-        role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
-        if role == "system":
-            content = (
-                msg.get("content")
-                if isinstance(msg, dict)
-                else getattr(msg, "content", None)
-            )
-            if isinstance(content, str):
-                system_content = content
-                break
-
-    if not system_content:
-        return
-
-    prompt_hash = hashlib.sha256(system_content.encode()).hexdigest()[:16]
-    if prompt_hash == cfg.pinned_system_prompt_hash:
-        return
-
-    try:
-        tokenizer = None
-        if hasattr(cfg.engine, "_tokenizer"):
-            tokenizer = cfg.engine._tokenizer
-        elif hasattr(cfg.engine, "_model") and hasattr(cfg.engine._model, "tokenizer"):
-            tokenizer = cfg.engine._model.tokenizer
-
-        if tokenizer is None:
-            return
-
-        system_tokens = tokenizer.encode(system_content)
-        if not system_tokens or len(system_tokens) < 16:
-            return
-
-        if (
-            hasattr(cfg.engine, "_prefix_cache")
-            and cfg.engine._prefix_cache is not None
-        ):
-            cache = cfg.engine._prefix_cache
-            if hasattr(cache, "pin_prefix"):
-                if cache.pin_prefix(system_tokens):
-                    cfg.pinned_system_prompt_hash = prompt_hash
-                    logger.info(
-                        f"Auto-pinned system prompt: {len(system_tokens)} tokens, "
-                        f"hash={prompt_hash}"
-                    )
-                    return
-
-        if (
-            hasattr(cfg.engine, "_cache_manager")
-            and cfg.engine._cache_manager is not None
-        ):
-            cache = cfg.engine._cache_manager
-            if hasattr(cache, "pin_prefix"):
-                if cache.pin_prefix(system_tokens):
-                    cfg.pinned_system_prompt_hash = prompt_hash
-                    logger.info(
-                        f"Auto-pinned system prompt (trie): {len(system_tokens)} tokens, "
-                        f"hash={prompt_hash}"
-                    )
-                    return
-
-    except Exception as e:
-        logger.debug(f"System prompt pinning failed: {e}")
-
-
 # ── Disconnect detection ───────────────────────────────────────────
 
 
 def _dual_lane_disconnect_schedulers(engine) -> tuple[object, ...]:
-    """Return both schedulers for the qualified MLLM/text dual lane."""
+    """Return both schedulers for the MLLM/text dual lane."""
     if not getattr(engine, "_mllm_native_text_engine", False):
         return ()
 
@@ -3938,7 +3864,7 @@ def _resolve_sync_scheduler_for_abort(engine):
     ``_engine.scheduler`` would enqueue the abort into the wrong
     pending set and leave the real request running. The
     ``_is_mllm`` flag is the canonical active-path signal for ordinary
-    single-lane engines. The qualified Qwen3.6 dual lane is the exception:
+    single-lane engines. The MLLM/text dual lane is the exception:
     ``_mllm_native_text_engine`` means either scheduler may own the request,
     so both receive the ID and reject it when they are not the owner.
 
@@ -3964,7 +3890,7 @@ def _resolve_sync_scheduler_for_abort(engine):
     ``engine.abort_request`` as a last resort with documented
     fire-and-forget semantics).
     """
-    # The qualified Qwen3.6 MLLM path can own a media request in the MLLM
+    # The dual-lane MLLM path can own a media request in the MLLM
     # scheduler or a text-only request in the native-cache scheduler. Request
     # IDs are the only ownership signal available to the disconnect guard, so
     # give both synchronous schedulers the ID; the non-owner rejects it.

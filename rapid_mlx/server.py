@@ -164,7 +164,6 @@ from .service.helpers import (  # noqa: F401 — re-export for backward compat
     _disconnect_guard,
     _extract_token_logprob,
     _inject_json_instruction,
-    _maybe_pin_system_prompt,
     _parse_tool_calls_with_parser,
     _resolve_frequency_penalty,
     _resolve_max_tokens,
@@ -248,6 +247,10 @@ _telemetry_model_served_locks = {
 # that intentionally want the audio routes mounted (e.g. side-car patterns
 # where the audio backend lives in a separate process the routes proxy to).
 _enable_audio_lane: bool = False
+# Opt-in for the read-only web dashboard at /admin (``--admin``). The
+# dashboard router is attached by :func:`register_dashboard_router_if_enabled`
+# only when this is set; without the flag /admin answers the stock 404.
+_dashboard_enabled: bool = False
 _model_path: str | None = (
     None  # Actual model path (for cache dir, not affected by --served-model-name)
 )
@@ -385,7 +388,6 @@ _relocate_mid_conversation_system: bool = False
 
 # Pinned prefix cache (Tier 0 optimization)
 _pin_system_prompt: bool = False  # Auto-pin system prompt prefix cache blocks
-_pinned_system_prompt_hash: str | None = None  # Hash of pinned system prompt
 _mongrel_kv_dir: str | None = None
 _mongrel_kv_hmac_key: bytes | None = None
 
@@ -3012,43 +3014,32 @@ def load_model(
 
     # Alias-declared ``is_text_only`` → the registered ``force_text``
     # routing kwarg. When an alias profile pins ``is_text_only=True``
-    # (e.g. Ternary-Bonsai-27B: a multimodal-config checkpoint whose
-    # vision path our mlx-vlm loader can't drive, but whose text tower is
-    # coherent via mlx-lm's qwen3_5), fold that into the effective
-    # ``force_text`` so the text-only mlx-lm lane is chosen with no CLI
-    # flag. This is NOT a new routing surface: ``is_text_only`` is a
+    # (e.g. Ternary-Bonsai-27B: a multimodal-config
+    # checkpoint served through mlx-lm by default), fold that into the
+    # effective ``force_text`` so the text-only mlx-lm lane is chosen with
+    # no CLI flag. This is NOT a new routing surface: ``is_text_only`` is a
     # state description (parallel to ``is_hybrid`` / ``is_moe``) and it
     # feeds the SAME ``force_text`` kwarg already registered in
     # ``AUTO_ROUTING_FLAG_PAIRS`` (``--mllm`` / ``--no-mllm``, #393).
     #
-    # Set it UNCONDITIONALLY (do NOT gate on ``not force_mllm``): an
-    # explicit ``--mllm`` on such an alias must then collide with this
-    # ``force_text=True`` at the ``force_mllm and force_text``
-    # mutual-exclusion check below and raise loudly — an operator who
-    # insists on the (broken) MLLM path for a text-only-pinned alias gets
-    # a clear error, NOT a silent flip to the garbling MLLM engine.
-    # Gating on ``not force_mllm`` here would suppress that guard and
-    # silently select the broken path (codex #1116 BLOCKING).
+    # An explicit ``--mllm`` (``force_mllm=True``) overrides the alias's
+    # default ``is_text_only=True`` so operators can opt into the vision
+    # lane (#6327). Direct ``load_model(force_mllm=True, force_text=True)``
+    # (and ``--mllm --no-mllm``) are still rejected by the guard above.
     if _profile is not None and _profile.is_text_only:
-        if not force_text:
-            logger.info(
-                "Alias profile declares is_text_only=True — routing to the "
-                "text-only mlx-lm lane (MLLM auto-detection overridden per "
-                "alias, #393)"
-            )
-        force_text = True
-        # Fail FAST on the alias-pin ↔ ``--mllm`` conflict — before the
-        # generation-config load / guardrail I/O below. The
-        # general ``force_mllm and force_text`` guard further down still
-        # covers direct ``load_model(force_mllm=True, force_text=True)``
-        # callers; this early raise just avoids doing config I/O for an
-        # invocation we already know is invalid (codex #1116 nit).
         if force_mllm:
-            raise ValueError(
-                "force_mllm and force_text are mutually exclusive — "
-                "pick at most one to override auto-detection. "
-                "(alias pins is_text_only=True but --mllm was also given)"
+            logger.info(
+                "Explicit --mllm overrides alias profile is_text_only=True — "
+                "routing to the MLLM lane"
             )
+        else:
+            if not force_text:
+                logger.info(
+                    "Alias profile declares is_text_only=True — routing to the "
+                    "text-only mlx-lm lane (MLLM auto-detection overridden per "
+                    "alias, #393)"
+                )
+            force_text = True
 
     # Hybrid vision checkpoints retain the MLLM lane when the installed
     # runtime supports their architecture. Lane resolution may still choose
@@ -3569,6 +3560,12 @@ def load_model(
     # behaviour the Bo R13/R14 fuzz wave asked for.
     register_audio_routes_if_enabled()
 
+    # The dashboard router is attached only when the server was started
+    # with ``--admin``; without the flag /admin stays a stock 404. Calling
+    # the helper here keeps the decision close to the boot state that
+    # drives it, next to the audio gate above.
+    register_dashboard_router_if_enabled()
+
 
 async def _load_dynamic_resident_model(
     model_name: str,
@@ -3971,7 +3968,6 @@ def _sync_config() -> None:
     cfg.relocate_mid_conversation_system = _relocate_mid_conversation_system
     cfg.thinking_token_budget = _thinking_token_budget
     cfg.pin_system_prompt = _pin_system_prompt
-    cfg.pinned_system_prompt_hash = _pinned_system_prompt_hash
     cfg.mongrel_kv_dir = _mongrel_kv_dir
     cfg.mongrel_kv_hmac_key = _mongrel_kv_hmac_key
     cfg.mcp_executor = _mcp_executor
@@ -4211,6 +4207,24 @@ app.include_router(_mcp_admin_router)
 # stock 404 instead of advertising routes that 500 on first call.
 app.include_router(_cache_router)
 app.include_router(_prefill_router)
+# The read-only web dashboard at /admin is opt-in: it is attached by
+# register_dashboard_router_if_enabled() (called from load_model and the
+# serve entrypoints) only when the server is started with --admin.
+
+
+def register_dashboard_router_if_enabled() -> bool:
+    """Attach the ``/admin`` dashboard router only when ``--admin`` was passed.
+
+    Returns True when the router was attached on this call, False
+    otherwise. Idempotent: called from ``load_model`` and from the
+    ``rapid-mlx serve`` / ``python -m rapid_mlx.server`` entrypoints, and
+    guarded by an app-local sentinel in ``register_dashboard_router``.
+    """
+    if not _dashboard_enabled:
+        return False
+    from .web.dashboard import register_dashboard_router
+
+    return register_dashboard_router(app, lambda: _dashboard_enabled)
 
 
 def register_audio_routes_if_enabled() -> bool:
@@ -4692,12 +4706,12 @@ Examples:
     parser.add_argument(
         "--decode-stall-target-ms",
         type=float,
-        default=250.0,
+        default=500.0,
         metavar="MS",
         help=(
             "Target wait between a decoding request's tokens while another "
-            "prompt prefills (default: 250). 0 disables the bound and the "
-            "even time split between writing and reading sessions."
+            "prompt prefills (default: 500). 0 disables the bound and the "
+            "fifth of the time that decoding gets until the prompt is read."
         ),
     )
     parser.add_argument(
@@ -4734,6 +4748,16 @@ Examples:
             "Mount the ``/v1/audio/*`` routes even when the loaded model "
             "is text-only. Audio-capable models auto-mount the routes; "
             "this flag is only needed on text-mode boots."
+        ),
+    )
+    # Opt-in for the read-only web dashboard at /admin.
+    parser.add_argument(
+        "--admin",
+        action="store_true",
+        default=False,
+        help=(
+            "Mount the read-only web management dashboard at ``/admin``. "
+            "Off by default; without this flag /admin answers 404."
         ),
     )
 
@@ -4876,6 +4900,7 @@ def main():
         _context_length
     global _default_temperature, _default_top_p, _default_top_k
     global _enable_audio_lane
+    global _dashboard_enabled
     # Task #292: forward ``--enable-audio`` to the gate that decides
     # whether ``load_model``'s post-load hook attaches the audio router.
     # Codex r2 NIT #2: assign from the parsed value directly so a second
@@ -4884,6 +4909,7 @@ def main():
     # without this the gate would silently advertise audio on the next
     # text-only boot.
     _enable_audio_lane = bool(getattr(args, "enable_audio", False))
+    _dashboard_enabled = bool(getattr(args, "admin", False))
     # Env-fallback for the bearer key: keep it out of argv where
     # ``ps -ef`` would leak it. ``_resolve_api_key`` is the single
     # SSOT for the policy (inline-wins, env-fallback) — see its
@@ -4943,13 +4969,17 @@ def main():
     _early_spec_decode = getattr(args, "spec_decode", "none") or "none"
     if _early_spec_decode == "none" and getattr(args, "force_spec_decode", False):
         _early_spec_decode = "auto"
+    _early_force_mllm = getattr(args, "mllm", False)
     if not _early_generative_media:
         _preflight_vision_runtime(
             args.model,
-            force_mllm=getattr(args, "mllm", False),
+            force_mllm=_early_force_mllm,
             force_text=(
                 getattr(args, "no_mllm", False)
-                or bool(_early_profile is not None and _early_profile.is_text_only)
+                or (
+                    not _early_force_mllm
+                    and bool(_early_profile is not None and _early_profile.is_text_only)
+                )
             ),
             requested_spec_decode=_early_spec_decode,
         )

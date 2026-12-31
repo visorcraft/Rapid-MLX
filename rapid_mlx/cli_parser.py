@@ -862,13 +862,13 @@ def _add_serve_parser(
     serve_parser.add_argument(
         "--decode-stall-target-ms",
         type=float,
-        default=250.0,
+        default=500.0,
         metavar="MS",
         help=(
             "While a request is decoding, size prompt chunks of a concurrent "
             "prefill so the decoder waits about this long between tokens, and "
-            "share the time evenly between sessions that write and sessions "
-            "that read (default: 250). 0 disables both."
+            "give decoding a fifth of the time until the prompt is read "
+            "(default: 500). 0 disables both."
         ),
     )
     serve_parser.add_argument(
@@ -1486,6 +1486,14 @@ def _add_serve_parser(
         "requests to a separate process. Audio-capable models "
         "(kokoro / whisper / parakeet / chatterbox / vibevoice / voxcpm) "
         "auto-mount the routes — this flag is only needed on text-mode boots.",
+    )
+    # Opt-in for the read-only web dashboard at /admin.
+    serve_parser.add_argument(
+        "--admin",
+        action="store_true",
+        default=False,
+        help="Mount the read-only web management dashboard at ``/admin``. "
+        "Off by default; without this flag /admin answers 404.",
     )
     # Prefill step size
     serve_parser.add_argument(
