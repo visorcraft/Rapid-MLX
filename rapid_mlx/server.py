@@ -1633,23 +1633,6 @@ class ResolvedCORSPolicy:
 
 _last_resolved_cors_policy: ResolvedCORSPolicy | None = None
 
-_EXTENSION_UUID_HOST = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
-_EXTENSION_ORIGIN_PATTERNS = {
-    "chrome-extension://*": r"chrome-extension://[a-p]{32}",
-    "moz-extension://*": f"moz-extension://{_EXTENSION_UUID_HOST}",
-    "safari-web-extension://*": f"safari-web-extension://{_EXTENSION_UUID_HOST}",
-}
-
-
-def _extension_origin_regex(origins: list[str]) -> str | None:
-    """Compile only supported scheme wildcards, never operator-supplied regex."""
-    patterns = [
-        pattern
-        for entry, pattern in _EXTENSION_ORIGIN_PATTERNS.items()
-        if entry in origins
-    ]
-    return "(?:" + "|".join(patterns) + ")" if patterns else None
-
 
 def get_resolved_cors_policy() -> ResolvedCORSPolicy | None:
     """Return the policy configured during this process's CLI startup."""
@@ -1807,12 +1790,17 @@ def configure_cors(
     # …`` on origin/method/headers mismatch. Browsers still block the
     # real request because ACAO is absent; devtools sees the missing
     # header instead of a cryptic 400 envelope.
+    from .middleware.browser_security import (
+        EXTENSION_ORIGIN_PATTERNS,
+        extension_origin_regex,
+    )
+
     app.add_middleware(
         _SpecAlignedCORSMiddleware,
         allow_origins=[
-            origin for origin in origins if origin not in _EXTENSION_ORIGIN_PATTERNS
+            origin for origin in origins if origin not in EXTENSION_ORIGIN_PATTERNS
         ],
-        allow_origin_regex=_extension_origin_regex(origins),
+        allow_origin_regex=extension_origin_regex(origins),
         allow_credentials=allow_credentials,
         allow_methods=list(methods) if methods is not None else ["*"],
         allow_headers=list(headers) if headers is not None else ["*"],
@@ -2028,6 +2016,15 @@ def configure_cors_from_env(
         _last_resolved_cors_policy = None
         return []
 
+    if "*" not in origins:
+        from .middleware.browser_security import BrowserSecurityMiddleware
+
+        # Allowing one origin must not open the server to all the others.
+        app.add_middleware(
+            BrowserSecurityMiddleware,
+            deny_cross_origin=True,
+            allowed_origins=origins,
+        )
     _last_resolved_cors_policy = ResolvedCORSPolicy(
         origins=tuple(origins),
         methods=tuple(methods),
@@ -4198,8 +4195,8 @@ app.include_router(_images_router)
 app.include_router(_embeddings_router)
 app.include_router(_rerank_router)
 app.include_router(_mcp_router)
-# ``/v1/mcp/reload`` — separate router so the Bearer-OR-x-api-key gate applies
-# even when ``--api-key`` is unset (mirrors ``_health_admin_router``).
+# ``/v1/mcp/reload`` — separate router for its Bearer-OR-x-api-key gate (mirrors
+# ``_health_admin_router``). Without ``--api-key`` any local process passes it.
 app.include_router(_mcp_admin_router)
 # Task #292: ``_audio_router`` is registered LAZILY (after model load) by
 # :func:`register_audio_routes_if_enabled` — text-only servers (Bo R13/R14
@@ -4341,6 +4338,18 @@ Examples:
             "Pass 0.0.0.0 to expose the server on every interface "
             "(LAN reachable)."
         ),
+    )
+    parser.add_argument(
+        "--cors-origins",
+        nargs="+",
+        default=None,
+        help="Browser origins allowed to call the server (default: none)",
+    )
+    parser.add_argument(
+        "--trusted-hosts",
+        nargs="+",
+        default=None,
+        help="Host names to accept besides the loopback ones",
     )
     parser.add_argument(
         "--port",
@@ -5273,6 +5282,10 @@ def main():
             "--force-openai-harmony-streaming and "
             "--no-openai-harmony-streaming are mutually exclusive"
         )
+    # Same browser defaults, in the same order, as ``rapid-mlx serve``.
+    configure_cors_from_env(args.cors_origins)
+    configure_trusted_hosts(args.trusted_hosts)
+
     from .telemetry.server_start import failure_stage
 
     with failure_stage("prepare"):

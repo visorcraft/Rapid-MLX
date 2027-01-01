@@ -266,6 +266,8 @@ struct ChatView: View {
     /// hero and the composer read their copy off this, so they cannot
     /// describe the same lifecycle differently.
     var readiness: ModelReadiness
+    /// First-run setup will start the model itself once its download lands.
+    var startsAfterDownload: Bool = false
     /// The progress snapshot ``ContentView`` resolved for the same selected
     /// alias as ``readiness``. Supplies the byte counts and the stable ETA the
     /// composer's load status shows; never consulted outside a working state.
@@ -312,7 +314,11 @@ struct ChatView: View {
     /// The picker lives in the compose box now, not a top control bar.
     @Environment(DownloadManager.self) private var downloads
     @Environment(QuickstartCoordinator.self) private var quickstart
+    @Environment(BrowseApprovalStore.self) private var browseApproval: BrowseApprovalStore?
+    @Environment(MCPToolApprovalStore.self) private var mcpApproval: MCPToolApprovalStore?
     @Environment(\.controlActiveState) private var controlActiveState
+    /// Present only when cloud answers are switched on.
+    @Environment(CloudAccountModel.self) private var cloud: CloudAccountModel?
 
     private var draft: String { viewModel.composerDraft }
     private var draftBinding: Binding<String> {
@@ -331,6 +337,10 @@ struct ChatView: View {
     @State private var photoCapabilityNotice = PhotoCapabilityNotice()
     /// Speaking into the draft. The button is absent in a build without the engine.
     @State var voice = VoiceInputSession.live()
+    /// Reading a reply aloud.
+    @State private var speaker = ReplySpeaker()
+    /// Taking turns by voice, on top of the two above.
+    @State private var talk = VoiceConversation()
     @State private var isAttachmentDropTarget = false
     @State private var composeFocusToken: Int = 0
     /// Incremented every time the user tries to send while gated. Drives
@@ -432,12 +442,16 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if viewModel.isCloudChat { CloudChatHeader() }
             transcript
             if nextStepHint.isVisible { nextStepRow }
             Divider()
             composeBar
         }
-        .artifactPanel(model: artifactPanel, messages: messages)
+        .artifactPanel(
+            model: artifactPanel, messages: messages,
+            onRepair: viewModel.isStreaming ? nil : { sendSuggestion($0) }
+        )
         .background(RapidTheme.surfaceCanvas)
         .onChange(of: viewModel.successfulReplyCount, initial: true) { _, count in
             if count > 0 { nextStepHint.replySucceeded(containsCode: viewModel.lastSuccessfulReplyHasCode) }
@@ -460,11 +474,17 @@ struct ChatView: View {
             }
         }
         .onChange(of: viewModel.startAndSendIntent) { _, _ in resolveStartAndSend() }
+        .onChange(of: cloud?.account != nil, initial: true) { _, connected in
+            if connected { viewModel.answerAfterSignIn() }
+        }
         .onChange(of: viewModel.isStreaming) { _, _ in resolveStartAndSend() }
+        .onChange(of: downloads.job(for: alias)?.status) { _, _ in resolveStartAndSend() }
         .onChange(of: attachmentDraft.isImportingFiles) { _, _ in resolveStartAndSend() }
         .onDisappear {
             // Normal startup keeps ChatView mounted: idle/starting/ready all map to .chat.
-            viewModel.startAndSendIntent = StartAndSendIntent()
+            viewModel.startAndSendIntent.composerDisappeared(
+                hasAttachments: attachmentDraft.hasAttachments || attachmentDraft.isImportingFiles
+            )
         }
         // Forward an external focus request onto the composer's own token.
         // Routed through the existing token rather than a second mechanism
@@ -496,6 +516,15 @@ struct ChatView: View {
         .onChange(of: draft) { _, _ in photoCapabilityNotice.dismiss() }
         .modifier(VoiceInputLifecycle(
             session: voice, draft: draft, conversationID: viewModel.activeConversationID
+        ))
+        .modifier(ReplySpeakerLifecycle(
+            speaker: speaker,
+            isReplyShown: speaker.messageID.map { id in viewModel.messages.contains { $0.id == id } } ?? true,
+            isListening: voice.isActive
+        ))
+        .modifier(VoiceConversationLifecycle(
+            conversationID: viewModel.activeConversationID, alias: alias,
+            canSend: readiness.sendAllowed, end: endVoiceConversation
         ))
     }
 
@@ -696,8 +725,9 @@ struct ChatView: View {
                         // actually pressed gave no feedback whatsoever. It now
                         // dims and carries the Send tooltip's sentence, which
                         // is the pattern ``sendOrStopButton`` already uses.
-                        retryEnabled: readiness.sendAllowed && !viewModel.isOwnerBackedChat,
-                        retryTooltip: readiness.sendTooltip,
+                        retryEnabled: turnsAllowed && !viewModel.isOwnerBackedChat,
+                        retryTooltip: viewModel.isCloudChat ? String(localized: "Retry response") : readiness.sendTooltip,
+                        isCloudAnswer: viewModel.isCloudChat,
                         // Switching branches replays no turn, so unlike Edit
                         // and Retry it deliberately does NOT go through
                         // ``acknowledgeIfNotReady`` — reading an answer the
@@ -706,6 +736,12 @@ struct ChatView: View {
                         branchPosition: viewModel.branchPosition(of: message.id),
                         onSelectBranch: { delta in
                             _ = viewModel.stepBranch(from: message.id, by: delta)
+                        },
+                        isBeingRead: speaker.messageID == message.id,
+                        onReadAloud: {
+                            // Or the microphone would write the reply into the draft.
+                            voice.finish()
+                            speaker.toggle(message.id, text: $0)
                         },
                         // Deleting removes content the model already produced,
                         // so like the branch switcher it stays available with
@@ -789,8 +825,18 @@ struct ChatView: View {
     /// Streaming is deliberately absent. A reply arriving is work, but it
     /// is work the user can already see landing token by token, and it
     /// does not block the surface.
+    /// Whether a turn can start now. The cloud does not wait for this Mac.
+    private var turnsAllowed: Bool { viewModel.isCloudChat || readiness.sendAllowed }
+
+    /// Listed in the model menu, never chosen by itself.
+    private var offersCloud: Bool {
+        cloud?.isOff == false && !isTemporary && !viewModel.isCloudChat && viewModel.folderChatScope == nil
+            && !attachmentDraft.hasAttachments && !viewModel.isStreaming
+    }
+
     private var loadStatus: ComposerLoadStatus? {
-        ComposerLoadStatus.resolve(readiness: readiness, progress: loadProgress,
+        guard !viewModel.isCloudChat else { return nil }
+        return ComposerLoadStatus.resolve(readiness: readiness, progress: loadProgress,
                                    downloadStatus: downloads.job(for: alias)?.status)
     }
 
@@ -868,10 +914,11 @@ struct ChatView: View {
     /// second time above it made the two surfaces compete. Decision states
     /// (choose / download / start) keep their hero copy.
     private var emptyStateSubtitle: String {
-        loadStatus?.phase == .stopped ? String(localized: "Private AI, right on your Mac.") : Self.heroCopy(for: readiness).subtitle
+        if viewModel.isCloudChat { return String(localized: "Answers come from the cloud, not from this Mac.") }
+        return loadStatus?.phase == .stopped ? String(localized: "Private AI, right on your Mac.") : Self.heroCopy(for: readiness).subtitle
     }
 
-    private var downloadHint: String? { loadStatus?.phase == .stopped ? nil : Self.heroCopy(for: readiness).hint }
+    private var downloadHint: String? { viewModel.isCloudChat || loadStatus?.phase == .stopped ? nil : Self.heroCopy(for: readiness).hint }
 
     static func heroCopy(for readiness: ModelReadiness) -> (subtitle: String, hint: String?) {
         if ComposerLoadStatus.resolve(readiness: readiness, progress: nil) != nil {
@@ -932,7 +979,15 @@ struct ChatView: View {
             // the same fact twice. Once the model is ready the slot
             // reverts to turn-level errors (a 500 from a healthy server),
             // which readiness has no opinion about.
-            if !readiness.isReady && loadStatus == nil {
+            if viewModel.cloudMessageIsUnanswered {
+                CloudNoticeCard(
+                    problem: viewModel.cloudProblem, creditWhenStopped: viewModel.cloudCreditWhenStopped, account: cloud,
+                    onRetry: { viewModel.answerCloudMessageAgain() },
+                    onUseThisMac: { viewModel.continueOnThisMac() }
+                )
+                .frame(maxWidth: contentMaxWidth)
+                .frame(maxWidth: .infinity)
+            } else if !viewModel.isCloudChat && !readiness.isReady && loadStatus == nil {
                 // Stands down while the composer's own status slot is
                 // showing a download, a load or a failed start: that slot
                 // renders the same ``ModelReadiness``, so keeping the
@@ -1023,6 +1078,7 @@ struct ChatView: View {
                     .padding(.horizontal, RapidTheme.Space.xs)
                     .transition(.opacity)
                 }
+                if queuedSendIsVisible { queuedSendRow }
                 if let title = viewModel.folderChatTitle {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -1052,12 +1108,17 @@ struct ChatView: View {
                     text: draftBinding,
                     conversationIdentity: viewModel.activeConversationID,
                     focusToken: composeFocusToken,
-                    isStreaming: viewModel.isStreaming || voice.isActive,
+                    isStreaming: viewModel.isStreaming || voice.isActive || talk.isOn,
                     placeholder: voice.phase == .listening
                         ? String(localized: "Speak now…") : loadStatus?.phase == .stopped
-                        ? String(localized: "Resume the download to chat…") : readiness.composerPlaceholder,
+                        ? String(localized: "Resume the download to chat…")
+                        : viewModel.isCloudChat
+                        ? String(localized: "Message \(CloudModel.standardName)…") : readiness.composerPlaceholder,
                     onSubmit: send,
-                    onCancel: { if voice.isActive { voice.finish() } else { viewModel.stop() } },
+                    onCancel: {
+                        endVoiceConversation()
+                        if voice.isActive { voice.finish() } else { viewModel.stop() }
+                    },
                     onPasteAttachments: pasteAttachmentsFromClipboard,
                     onDropAttachments: addAttachmentURLs,
                     onComposingBegan: { voice.cancel() },
@@ -1121,7 +1182,20 @@ struct ChatView: View {
 
     /// Bottom row of the compose box: the inline model picker on the
     /// right, then the send/stop button — Ollama's `model ▾  ⬆` cluster.
+    @ViewBuilder
     private var composerControls: some View {
+        if viewModel.isCloudChat {
+            HStack(spacing: RapidTheme.Space.sm) {
+                Spacer(minLength: 0)
+                CloudModelMenu { viewModel.continueOnThisMac() }
+                sendOrStopButton.fixedSize()
+            }
+        } else {
+            localComposerControls
+        }
+    }
+
+    private var localComposerControls: some View {
         HStack(spacing: RapidTheme.Space.sm) {
             Button {
                 showsAttachmentMenu.toggle()
@@ -1251,7 +1325,8 @@ struct ChatView: View {
                 knownNonChatAliases: knownNonChatAliases,
                 quickstart: quickstart,
                 composerStyle: true,
-                onUserSelection: onUserModelSelection
+                onUserSelection: onUserModelSelection,
+                onCloudSelection: offersCloud ? { viewModel.continueInCloud() } : nil
             )
             // Require the live residency snapshot, not merely a ready process:
             // legacy engines and the brief pre-refresh window can expose a
@@ -1264,19 +1339,78 @@ struct ChatView: View {
                     .fixedSize()
             }
             if voice.isAvailable {
-                VoiceInputButton(session: voice) {
-                    composeFocusToken &+= 1
-                    let conversationID = viewModel.activeConversationID
-                    voice.start(
-                        read: { viewModel.activeConversationID == conversationID ? viewModel.composerDraft : nil },
-                        write: { viewModel.composerDraft = $0 }
-                    )
+                if !talk.isOn {
+                    VoiceInputButton(session: voice, start: { startVoiceInput() }, send: { send() })
+                        .fixedSize()
                 }
-                .fixedSize()
+                if talk.isOn || !voice.isActive {
+                    VoiceConversationButton(
+                        conversation: talk,
+                        level: voice.level,
+                        // Words typed before would be sent with the first
+                        // spoken ones, before the user pressed Send.
+                        hasDraft: !draft.isEmpty,
+                        start: startVoiceConversation,
+                        end: endVoiceConversation
+                    )
+                    .disabled(!talk.isOn && (!readiness.sendAllowed || viewModel.isStreaming || !draft.isEmpty))
+                    .fixedSize()
+                }
             }
             sendOrStopButton
                 .fixedSize()
         }
+    }
+
+    private func startVoiceInput(pause: (limit: Duration, action: () -> Void)? = nil) {
+        composeFocusToken &+= 1
+        let conversationID = viewModel.activeConversationID
+        voice.start(
+            read: { viewModel.activeConversationID == conversationID ? viewModel.composerDraft : nil },
+            write: { viewModel.composerDraft = $0 },
+            pause: pause
+        )
+    }
+
+    private func startVoiceConversation() {
+        speaker.stop()
+        let conversationID = viewModel.activeConversationID
+        talk.start(.init(
+            listen: { startVoiceInput(pause: (VoiceConversation.pause, { send() })) },
+            isListening: { voice.isActive },
+            stopListening: { voice.cancel() },
+            lastSent: { viewModel.messages.last { $0.role == .user }?.id },
+            isReplying: { viewModel.isStreaming },
+            isAsking: {
+                browseApproval?.pendingRequest != nil || mcpApproval?.pendingRequest != nil
+                    || viewModel.ownerApprovals.values.contains { !$0.unavailable }
+            },
+            announceQuestion: {
+                // Read as the user's message: under the reply's own ID the
+                // reply would count as already being read.
+                guard let asked = viewModel.messages.last(where: { $0.role == .user }) else { return }
+                speaker.toggle(asked.id, text: String(localized: "I have a question for you on the screen."))
+            },
+            read: {
+                // Sources may follow the answer as rows of their own.
+                let latest = viewModel.messages.last { $0.role == .assistant || $0.role == .user }
+                guard viewModel.activeConversationID == conversationID, let reply = latest,
+                      reply.role == .assistant, reply.status == .complete else { return false }
+                speaker.toggle(reply.id, text: SelectTextSheet.selectableText(for: reply.content))
+                return true
+            },
+            isReading: { speaker.messageID != nil },
+            isTakenOver: { viewModel.activeConversationID != conversationID || !viewModel.composerDraft.isEmpty }
+        ))
+    }
+
+    /// Goes quiet at once and sends nothing more. What was said so far stays
+    /// in the draft, and a reply that is still being written goes on.
+    private func endVoiceConversation() {
+        guard talk.isOn else { return }
+        talk.stop()
+        voice.cancel()
+        speaker.stop()
     }
 
     /// A discoverable release valve beside the model it affects. The engine's
@@ -1405,7 +1539,10 @@ struct ChatView: View {
     @ViewBuilder
     private var sendOrStopButton: some View {
         if viewModel.isStreaming {
-            Button(action: { viewModel.stop() }) {
+            Button(action: {
+                endVoiceConversation()
+                viewModel.stop()
+            }) {
                 Image(systemName: "stop.fill")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(RapidTheme.sendButtonIcon)
@@ -1438,21 +1575,22 @@ struct ChatView: View {
             }
             .buttonStyle(.plain)
             .disabled(!sendEnabled)
-            .help(readiness.composerSendTooltip(hasDraft: hasDraft))
-            .accessibilityLabel(readiness.startAndSendAlias == nil
+            .help(viewModel.isCloudChat ? String(localized: "Send message") : readiness.composerSendTooltip(hasDraft: hasDraft))
+            .accessibilityLabel(viewModel.isCloudChat || readiness.startAndSendAlias == nil
                 ? String(localized: "Send message") : String(localized: "Start & Send"))
             .accessibilityIdentifier("ChatView.SendOrStopButton")
             // The tooltip alone is mouse-only. VoiceOver users get the
             // same sentence as the control's hint, so "why is this
             // dimmed" is answerable without a pointer.
-            .accessibilityHint(readiness.composerSendHint(hasDraft: hasDraft))
+            .accessibilityHint(viewModel.isCloudChat ? "" : readiness.composerSendHint(hasDraft: hasDraft))
         }
     }
 
     /// The composer may start a downloaded model; Retry/Edit/chips retain
     /// the ready-only gate. Pending intent disables both button and Return.
     private var sendEnabled: Bool {
-        hasDraft && (readiness.sendAllowed || readiness.startAndSendAlias != nil)
+        if viewModel.isCloudChat { return hasDraft }
+        return hasDraft && (readiness.sendAllowed || readiness.startAndSendAlias != nil || queuedSendWait != nil)
             && viewModel.startAndSendIntent.pending == nil && !attachmentDraft.isImportingFiles
             && (viewModel.isOwnerBackedChat || attachmentDraft.images.isEmpty || supportsImageInput)
     }
@@ -1464,20 +1602,73 @@ struct ChatView: View {
 
     // MARK: - Actions
 
+    /// At launch a load can be reported before the picker names its model;
+    /// there is nothing to queue a message against until the two agree.
+    private var queuedSendWait: StartAndSendIntent.Wait? {
+        readiness.alias == alias ? readiness.queuedSendWait : nil
+    }
+
+    private var queuedSendIsVisible: Bool {
+        guard let pending = viewModel.startAndSendIntent.pending else { return false }
+        return pending.wait != .start && pending.conversationID == viewModel.activeConversationID
+    }
+
+    /// Says what the accepted Send is waiting for, and takes it back.
+    private var queuedSendRow: some View {
+        HStack(spacing: RapidTheme.Space.sm) {
+            Label(String(localized: "Your message sends when the model is ready."), systemImage: "clock")
+                .font(RapidFont.secondary)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(String(localized: "Don't send yet")) {
+                viewModel.startAndSendIntent = StartAndSendIntent()
+            }
+            .buttonStyle(RapidSecondaryButtonStyle(height: RapidTheme.ControlHeight.small))
+            .fixedSize()
+            .accessibilityIdentifier("Composer.CancelQueuedSend")
+        }
+        .padding(.horizontal, RapidTheme.Space.xs)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("Composer.QueuedSend")
+    }
+
+    /// Nothing from this Mac's files goes into a cloud conversation.
+    private func refusesCloudAttachment() -> Bool {
+        guard viewModel.isCloudChat else { return false }
+        attachmentDraft.notice = String(localized: "Cloud conversations are text only for now.")
+        return true
+    }
+
     private func resolveStartAndSend() {
         let resolution = viewModel.startAndSendIntent.resolve(
             readiness: readiness, conversationID: viewModel.activeConversationID,
             selectedAlias: alias, isStreaming: viewModel.isStreaming,
-            isImportingFiles: attachmentDraft.isImportingFiles
+            isImportingFiles: attachmentDraft.isImportingFiles,
+            downloadStatus: downloads.job(for: alias)?.status,
+            startsAfterDownload: startsAfterDownload
         )
+        switch resolution {
         // Normal send rejects unsupported images with the existing notice and keeps the draft.
-        if case .send = resolution { send() }
+        case .send: send()
+        case .start: onReadinessAction(.start(alias: alias))
+        case .wait, .cancel: break
+        }
     }
 
     private func send() {
         // Sending mid-sentence waits for the last words, then sends them too.
         if voice.isActive {
             voice.finish { send() }
+            return
+        }
+        if viewModel.isCloudChat {
+            viewModel.submitComposerDraft(
+                hasAttachments: false, canSubmit: { !viewModel.isStreaming },
+                submit: { text in
+                    composeFocusToken &+= 1
+                    viewModel.send(text, alias: "", supportsImageInput: false)
+                }
+            )
             return
         }
         guard viewModel.startAndSendIntent.pending == nil else { return }
@@ -1487,6 +1678,14 @@ struct ChatView: View {
                 conversationID: viewModel.activeConversationID, alias: target
             )
             onReadinessAction(.start(alias: target))
+            return
+        }
+        if let wait = queuedSendWait {
+            guard sendEnabled, !viewModel.isStreaming else { return }
+            viewModel.startAndSendIntent.begin(
+                conversationID: viewModel.activeConversationID, alias: alias, wait: wait
+            )
+            VoiceOverAnnouncer.announce(String(localized: "Your message sends when the model is ready."))
             return
         }
         viewModel.submitComposerDraft(
@@ -1644,6 +1843,7 @@ struct ChatView: View {
 
     @discardableResult
     private func addAttachmentURLs(_ urls: [URL]) -> Bool {
+        guard !refusesCloudAttachment() else { return false }
         guard !attachmentDraft.isImportingFiles else { return false }
         photoCapabilityNotice.dismiss()
         // Filter before splitting, so images and documents get the same
@@ -1856,6 +2056,7 @@ struct ChatView: View {
         let pasteboard = NSPasteboard.general
         let pastedImage = NSImage(pasteboard: pasteboard)
         guard let image = pastedImage else { return false }
+        guard !refusesCloudAttachment() else { return true }
         if let tiff = image.tiffRepresentation,
            let rep = NSBitmapImageRep(data: tiff),
            let png = rep.representation(using: .png, properties: [:]) {
@@ -1905,7 +2106,7 @@ struct ChatView: View {
     /// text, ready to go through the moment the model is up.
     @discardableResult
     private func acknowledgeIfNotReady() -> Bool {
-        guard readiness.sendAllowed else {
+        guard turnsAllowed else {
             blockedSendAttempts &+= 1
             VoiceOverAnnouncer.announce(readiness.sendTooltip)
             return false
@@ -2040,6 +2241,7 @@ private struct MessageRow: View {
     /// The one sentence explaining a disabled Retry. Same string the
     /// Send button uses, so both channels say the same thing.
     var retryTooltip: String = String(localized: "Retry response")
+    var isCloudAnswer = false
     /// This turn's position among its alternatives, 1-based, or ``nil`` when
     /// it has none. Drives the `‹ 2/3 ›` switcher — absent means the control
     /// is not rendered at all, so a transcript that was never regenerated
@@ -2048,6 +2250,9 @@ private struct MessageRow: View {
     /// Step to the previous / next alternative. The argument is the signed
     /// offset, so one callback covers both arrows.
     var onSelectBranch: (Int) -> Void = { _ in }
+    /// Whether this reply is being read aloud, and how to start or stop that.
+    var isBeingRead = false
+    var onReadAloud: (String) -> Void = { _ in }
     /// How many turns deleting this message would remove, including
     /// everything on branches the user cannot currently see. ``nil`` disables
     /// the delete affordance entirely (the dev-snapshot harness and previews
@@ -2390,11 +2595,18 @@ private struct MessageRow: View {
                     .foregroundStyle(.secondary)
             }
             if message.contentTruncated {
-                Text(ChatMessage.lengthTruncationBadgeCopy)
+                Text(isCloudAnswer
+                    ? String(localized: "The answer reached its length limit. Ask it to continue.")
+                    : ChatMessage.lengthTruncationBadgeCopy)
                     .font(.rapid(.footnote))
                     .foregroundStyle(.secondary)
             }
-            if let stats = statsCaption {
+            if isCloudAnswer {
+                Label(String(localized: "Cloud"), systemImage: "cloud")
+                    .font(.rapid(.caption))
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("Chat.Cloud.AnswerMark")
+            } else if let stats = statsCaption {
                 Text(stats)
                     .font(.rapid(.caption))
                     .foregroundStyle(.tertiary)
@@ -2479,6 +2691,7 @@ private struct MessageRow: View {
             branchSwitcher
             copyButton(text: assistantCopyText, label: String(localized: "Copy response"))
             selectTextButton(text: assistantCopyText)
+            readAloudButton
             QuietIconButton(
                 symbol: "arrow.clockwise",
                 label: String(localized: "Retry response"),
@@ -2492,6 +2705,18 @@ private struct MessageRow: View {
             .accessibilityIdentifier(actionIdentifier("Retry"))
             deleteButton
         }
+    }
+
+    private var readAloudButton: some View {
+        QuietIconButton(
+            symbol: isBeingRead ? "stop.fill" : "speaker.wave.2",
+            label: isBeingRead ? String(localized: "Stop reading") : String(localized: "Read aloud"),
+            size: RapidTheme.ControlHeight.mini
+        ) {
+            onReadAloud(assistantCopyText)
+        }
+        .disabled(assistantCopyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .accessibilityIdentifier(actionIdentifier("ReadAloud"))
     }
 
     /// `‹ 2/3 ›` — steps between the alternative answers at this point in the

@@ -19,6 +19,24 @@ _configured_hosts: list[str] | None = None
 DEFAULT_TRUSTED_HOSTS = ("localhost", "127.0.0.1", "[::1]", "*.localhost")
 # Closed set of URL hostname spellings; do not expand via DNS or IP ranges.
 _LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
+
+_EXTENSION_UUID_HOST = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+EXTENSION_ORIGIN_PATTERNS = {
+    "chrome-extension://*": r"chrome-extension://[a-p]{32}",
+    "moz-extension://*": f"moz-extension://{_EXTENSION_UUID_HOST}",
+    "safari-web-extension://*": f"safari-web-extension://{_EXTENSION_UUID_HOST}",
+}
+
+
+def extension_origin_regex(origins: list[str]) -> str | None:
+    """Compile only supported scheme wildcards, never operator-supplied regex."""
+    patterns = [
+        pattern
+        for entry, pattern in EXTENSION_ORIGIN_PATTERNS.items()
+        if entry in origins
+    ]
+    return "(?:" + "|".join(patterns) + ")" if patterns else None
 
 
 def resolve_trusted_hosts(cli_hosts: list[str] | None = None) -> list[str]:
@@ -77,7 +95,7 @@ def _authority(value: str, scheme: str) -> tuple[str, int] | None:
 
 
 class BrowserSecurityMiddleware:
-    """Reject untrusted Hosts and, with CORS disabled, foreign Origins before dispatch.
+    """Reject untrusted Hosts and foreign Origins that are not listed before dispatch.
 
     Host policy applies even to probes and preflights; authenticated LAN mode
     exempts non-loopback peers from hostname matching. Origin checking additionally
@@ -91,15 +109,41 @@ class BrowserSecurityMiddleware:
         *,
         hosts: list[str] | None = None,
         deny_cross_origin: bool = False,
+        allowed_origins: list[str] | None = None,
     ) -> None:
         self.app = app
         self.hosts = hosts
         self.deny_cross_origin = deny_cross_origin
+        self.allowed_origins = frozenset(allowed_origins or ())
+        self.allowed_origin_regex = extension_origin_regex(allowed_origins or [])
         self.lan_inference_only = os.environ.get("RAPID_MLX_LAN_INFERENCE_ONLY") == "1"
+
+    def _leave_to_cors(self, scope: Scope, origins: list[str]) -> bool:
+        """Whether the CORS middleware behind this one should decide."""
+        if not self.allowed_origins:
+            return False
+        # A preflight runs no route; CORS answers it without granting access.
+        if scope.get("method") == "OPTIONS" and any(
+            k.lower() == b"access-control-request-method"
+            for k, _ in scope.get("headers", [])
+        ):
+            return True
+        return len(origins) == 1 and (
+            origins[0] in self.allowed_origins
+            or (
+                self.allowed_origin_regex is not None
+                and re.fullmatch(self.allowed_origin_regex, origins[0]) is not None
+            )
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
+            return
+        # No route has control characters in its path, but some router versions
+        # match "/path\n" as "/path" while path-based guards compare exactly.
+        if _CONTROL_CHARACTERS.search(scope.get("path") or ""):
+            await self._refuse(scope, receive, send, 400, "Invalid request path")
             return
         headers = scope.get("headers", [])
         host_values = [v.decode("latin-1") for k, v in headers if k.lower() == b"host"]
@@ -128,7 +172,7 @@ class BrowserSecurityMiddleware:
             origins = [
                 v.decode("latin-1") for k, v in headers if k.lower() == b"origin"
             ]
-            if origins:
+            if origins and not self._leave_to_cors(scope, origins):
                 origin = origins[0]
                 prefix = f"{scheme}://"
                 origin_authority = (
@@ -153,6 +197,8 @@ class BrowserSecurityMiddleware:
                     status = 403
         if status is not None:
             message = "Cross-origin requests disabled"
+            if self.allowed_origins:
+                message = "Origin is not listed in --cors-origins"
             if status == 400:
                 hostname = "<invalid>"
                 if authority is not None:
@@ -167,15 +213,18 @@ class BrowserSecurityMiddleware:
                     "Configure --trusted-hosts <name> to allow this hostname."
                 )
                 logging.getLogger(__name__).warning(message)
-            if scope["type"] == "websocket":
-                await send({"type": "websocket.close", "code": 1008})
-            else:
-                await PlainTextResponse(
-                    message,
-                    status_code=status,
-                )(scope, receive, send)
+            await self._refuse(scope, receive, send, status, message)
             return
         await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _refuse(
+        scope: Scope, receive: Receive, send: Send, status: int, message: str
+    ) -> None:
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+        else:
+            await PlainTextResponse(message, status_code=status)(scope, receive, send)
 
 
 def install_browser_security(
@@ -188,5 +237,6 @@ def install_browser_security(
             if hosts is not None
             else (_configured_hosts or resolve_trusted_hosts())
         ),
-        deny_cross_origin=not origins,
+        deny_cross_origin="*" not in origins,
+        allowed_origins=origins,
     )

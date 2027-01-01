@@ -396,6 +396,7 @@ struct ContentView: View {
         displayedModelSwitch: ServerManager.PendingModelSwitch?
     ) -> some View {
         content
+        .onChange(of: readiness) { _, new in activeChat.startAndSendIntent.modelBecame(new) }
         .onChange(of: server.state) { oldState, newState in
             // A chat-model replacement can keep the process or respawn it.
             // Dictation owns the same reconciliation entry point for both so
@@ -569,6 +570,10 @@ struct ContentView: View {
         // the user has turned on auto-approve in Settings (resolved before a
         // request is ever published), so it only appears on a real prompt.
         .modifier(BrowseApprovalDialog(store: browseApproval))
+        .modifier(BackgroundSetupDriver(
+            coordinator: quickstart, downloads: downloads, server: server, selectedAlias: alias,
+            catalogEntry: catalogEntries.first { $0.alias == alias }, catalogGeneration: catalogGeneration
+        ))
         // Issue #1716: per-tool consent for MCP connector tools. Same shape as
         // the browse sheet above — an MCP server is an arbitrary local process,
         // so "may the model run this" is a decision that belongs on screen.
@@ -1592,6 +1597,7 @@ struct ContentView: View {
                 alias: $alias,
                 knownNonChatAliases: knownNonChatAliases,
                 readiness: readiness,
+                startsAfterDownload: quickstart.backgroundSetup?.startsModel(alias) == true,
                 loadProgress: readiness.isWorking ? progressSnapshot : nil,
                 supportsImageInput: imageAvailability.isAvailable,
                 imageInputUnavailableMessage: imageAvailability.unavailableMessage,
@@ -1685,6 +1691,18 @@ struct ContentView: View {
                 // away is not re-asked on the next launch.
                 quickstart.skipForNow()
             },
+            onStartInBackground: {
+                // Counts as the user's own pick, so a session restore that is
+                // still pending cannot replace it.
+                userSelectionRevision &+= 1
+                alias = quickstart.selection.alias
+                modelChoiceRecoveryRequested = false
+                quickstartDismissedThisSession = true
+                section = Self.handoffSection(for: OnboardingIntent.consume())
+                VoiceOverAnnouncer.announce(String(localized: "Opening your first chat. You can type now."))
+                composerFocusRequest &+= 1
+            },
+            onStartInCloud: { chat.startCloudConversation() },
             // No `onBrowseAll` any more. It existed to lower this sheet while a
             // Settings window took over the catalogue; Browse all models is now
             // a micro-stage inside Step 2, so there is nothing to lower and

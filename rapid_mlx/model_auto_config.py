@@ -312,6 +312,25 @@ _MODEL_PATTERNS: list[tuple[re.Pattern, ModelConfig]] = [
             supports_spec_decode=False,
         ),
     ),
+    # MiniCPM5 text models: any build of them (such as an 8-bit mirror) writes
+    # the same tool calls as the three with an alias.
+    (
+        re.compile(r"minicpm[-_]?5[-_].*a\d+(?:\.\d+)?b", re.IGNORECASE),
+        ModelConfig(
+            tool_call_parser="minicpm",
+            reasoning_parser="qwen3",
+            is_moe=True,
+            supports_spec_decode=False,
+        ),
+    ),
+    (
+        re.compile(r"minicpm[-_]?5(?:[-_]|$)", re.IGNORECASE),
+        ModelConfig(
+            tool_call_parser="minicpm",
+            reasoning_parser="qwen3",
+            supports_spec_decode=False,
+        ),
+    ),
     # Qwen3.5 MoE (A3B / A10B / generic MoE markers) — hybrid
     # GatedDeltaNet + sparse experts (model_type=qwen3_5_moe). Must come
     # before the generic Qwen3 regex. r6-A R6-C1: the prior bare
@@ -1304,6 +1323,17 @@ def _detect_metadata_config(
             recommended_sampling=(("presence_penalty", 1.5), ("temperature", 0.1)),
         )
         reasons.append("Raon-1 nano hybrid text architecture")
+    elif model_types & {"nemochonk", "mistral_large5"}:
+        settings.update(
+            tool_call_parser="mistral",
+            reasoning_parser="mistral",
+            is_hybrid=True,
+            is_hybrid_explicit=True,
+            is_moe=True,
+            is_text_only=True,
+            supports_spec_decode=False,
+        )
+        reasons.append("NemoChonk text architecture with recurrent state")
     elif "flint" in model_types:
         settings.update(
             tool_call_parser="glm47",
@@ -1511,6 +1541,8 @@ def detect_model_config(model_path: str) -> ModelConfig | None:
             "flint",
             "hy_v4_flash",
             "inkling2_loop",
+            "mistral_large5",
+            "nemochonk",
         }:
             # These wire contracts belong to the checkpoint, even when a
             # renamed directory or parent matches another parser family.

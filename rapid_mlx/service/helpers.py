@@ -54,6 +54,7 @@ from ..parsing.token_ids import (
     extract_tool_calls,
     supports_token_method,
 )
+from ..prompt_tokenization import adds_special_tokens
 from ..tool_call_authorization import declared_names, log_drop, resolve_tool_names
 from ..tool_parsers import ToolParserManager
 from ..utils.chat_template import (
@@ -478,8 +479,13 @@ def _finalize_content_and_reasoning(
         token_ids=output_token_ids if text == raw_text else None,
         **extract_kwargs,
     )
+    # Later cleanup only knows ``<think>``. A parser with other markers says
+    # that its own split leaves nothing to clean.
+    content_is_final = getattr(reasoning_parser, "parsed_content_is_final", False)
     if tool_calls:
         reasoning_text, _ = extract(raw_text)
+        if content_is_final and cleaned_text:
+            cleaned_text = extract(cleaned_text)[1] or ""
     else:
         # Preserve raw reasoning boundaries; suffix cleanup runs on the visible
         # content after this extraction in each buffered route.
@@ -604,8 +610,8 @@ def _finalize_content_and_reasoning(
         # clobbered cleaned_text whenever the parser returned
         # ``(reasoning, None)`` — same regression by a different
         # route.)
-        if new_cleaned is not None:
-            cleaned_text = new_cleaned
+        if new_cleaned is not None or content_is_final:
+            cleaned_text = new_cleaned or ""
         # r5-D shared finalize-on-truncation plug (F-DGF-V080-B-7 /
         # F-DGF-V080-B-9, 2026-06-21). When the model was cut by
         # ``finish_reason="length"`` AND the parser's first pass
@@ -1034,6 +1040,17 @@ def _should_start_in_thinking(
     )
 
 
+def _is_open_in_think(reasoning_parser, raw_text: str) -> bool:
+    probe = getattr(reasoning_parser, "is_open_in_think", None)
+    if not callable(probe):
+        return False
+    try:
+        return probe(raw_text) is True
+    except Exception:
+        logger.warning("Reasoning parser is_open_in_think raised", exc_info=True)
+        return False
+
+
 def _rescue_silent_drop_from_reasoning(
     final_content: str | None,
     reasoning_text: str | None,
@@ -1229,6 +1246,15 @@ def _rescue_silent_drop_from_reasoning(
     if implicit_reasoning_until_close and reasoning_is_case4 and prompt_thinking_active:
         return final_content
     if truncated_mid_think:
+        return final_content
+    # The parser knows its own wire format, so ask it before the per-family
+    # checks below: a thought cut by the token limit is not the answer (#5295).
+    if (
+        finish_reason == "length"
+        and raw_text
+        and reasoning_parser is not None
+        and _is_open_in_think(reasoning_parser, raw_text)
+    ):
         return final_content
     # r5-D (F-DGF-V080-B-7, 2026-06-21): gemma4 channel-token analog
     # of the truncated-``<think>`` gate above. When generation is cut
@@ -5619,8 +5645,7 @@ def count_prompt_tokens(engine, prompt, *, prompt_tokens=None) -> int:
     if tokenizer is None:
         return 0
     try:
-        bos = getattr(tokenizer, "bos_token", None)
-        add_special_tokens = bos is None or not prompt.startswith(bos)
+        add_special_tokens = adds_special_tokens(tokenizer, prompt)
         # The engine's own encoder caches this exact prompt for the scheduler,
         # which tokenizes it again at admission. Looked up on the class so a
         # dynamic proxy or mock never stands in for the real method.
@@ -5629,7 +5654,7 @@ def count_prompt_tokens(engine, prompt, *, prompt_tokens=None) -> int:
         def encode():
             token_ids = (
                 encode_prompt_text(engine, prompt)
-                if add_special_tokens and callable(encode_prompt_text)
+                if callable(encode_prompt_text)
                 else None
             )
             if token_ids is None:
@@ -5643,7 +5668,7 @@ def count_prompt_tokens(engine, prompt, *, prompt_tokens=None) -> int:
                 tokenizer,
                 prompt,
                 add_special_tokens=add_special_tokens,
-                encode=encode if add_special_tokens else None,
+                encode=encode,
             )
             if prompt_tokens is not None
             else encode()

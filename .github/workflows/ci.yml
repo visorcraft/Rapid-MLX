@@ -587,6 +587,7 @@ jobs:
             tests/test_system_one_cli.py \
             tests/test_cli_parser_snapshot.py \
             tests/test_paged_cache.py \
+            tests/test_disk_kv_checkpoint.py \
             tests/test_mllm_continuous_batching.py \
             tests/test_mllm_batch_generator.py \
             tests/test_mllm_prefix_cache_persistence.py \
@@ -639,6 +640,7 @@ jobs:
             tests/test_affine8_attention.py \
             tests/test_quantized_recurrent_cache.py \
             tests/test_prefix_cache_eviction.py \
+            tests/test_saved_cache_owns_its_memory.py \
             tests/test_optimizations.py \
             tests/test_batching.py \
             tests/test_continuous_batching.py \
@@ -843,6 +845,7 @@ jobs:
             tests/test_ltx25_extension.py \
             tests/test_video_runtime_preflight.py \
             tests/test_ltx25_vendor_contract.py \
+            tests/test_nemochonk_model.py \
             -v --tb=short \
             -m "not slow" \
             -k "not Integration or serial_lane or explicit_context" \

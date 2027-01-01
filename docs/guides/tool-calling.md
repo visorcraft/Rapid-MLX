@@ -86,7 +86,7 @@ Use `--tool-call-parser` to select a parser for your model family:
 | `llama` | `llama3`, `llama4` | Llama 3.x, 4.x | `<function=name>` tags |
 | `minicpm` | | MiniCPM | `<function name=...><param name=...>` XML |
 | `minimax` | `minimax_m2` | MiniMax-M2 | `<minimax:tool_call>` with `<invoke>`/`<parameter>` XML |
-| `mistral` | | Mistral, Devstral | `[TOOL_CALLS]` JSON array |
+| `mistral` | | Mistral, Devstral, NemoChonk (Mistral 5) | `[TOOL_CALLS]` JSON array or `[TOOL_CALLS]name[ARGS]{...}` |
 | `muse` | | Muse Glimmer | `<atem:function_calls>` blocks in channel messages |
 | `nemotron` | `nemotron3` | NVIDIA Nemotron | `<tool_call><function=...><parameter=...>` |
 | `pythonic` | | Gemma 3 12B/27B | Python-list call syntax: `[get_weather(city='Paris')]` |
@@ -282,7 +282,7 @@ fixed revision, read the file, and serve that local copy.
 
 ```bash
 hf download netprojects/Nemotron-Labs-Dory2.0-4B-LayerFit-TCQ-MLX-3bit \
-  --revision a5fa31ae058583eb23fa0cc940bc581046859fde --local-dir ./dory2-tcq
+  --revision 173487d7bdb18f73ec80e2e9980037b38d3119f9 --local-dir ./dory2-tcq
 less ./dory2-tcq/dory2_tcq.py
 RAPID_MLX_TRUST_REMOTE_CODE=1 rapid-mlx serve ./dory2-tcq
 ```

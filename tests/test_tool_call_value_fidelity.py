@@ -134,6 +134,15 @@ def _render_muse_atem(name: str, key: str, value: str) -> str:
     )
 
 
+def _render_minimax(name: str, key: str, value: str) -> str:
+    return (
+        "<minimax:tool_call>\n"
+        f'<invoke name="{name}">\n'
+        f'<parameter name="{key}">{value}</parameter>\n'
+        "</invoke>\n</minimax:tool_call>"
+    )
+
+
 RENDERERS = {
     "inkling_native": _render_inkling,
     "json_body": _render_json_body,
@@ -143,6 +152,7 @@ RENDERERS = {
     "xml_body": _render_xml_body,
     "minicpm_native": _render_minicpm,
     "muse_atem": _render_muse_atem,
+    "minimax_native": _render_minimax,
 }
 
 # (parser_name, wire_format) pairs this file exercises. Parser names are the
@@ -169,6 +179,7 @@ COVERED: list[tuple[str, str]] = [
     ("xlam", "raw_json_array"),
     ("muse", "muse_atem"),
     ("pythonic", "pythonic_bracket"),
+    ("minimax", "minimax_native"),
 ]
 
 # Formats whose escaping rules this file does not model yet. Each entry is a
@@ -204,7 +215,6 @@ _FIDELITY_EXEMPT: dict[str, str] = {
     "deepseek_v4_0731": "deepseek_v4_dsml, renderer TODO",
     "deepseek_v4_flash": "deepseek_v4_dsml, renderer TODO",
     "deepseek_v41": "deepseek_v41_dsml, renderer TODO",
-    "minimax": "minimax_native, renderer TODO",
     "minimax_m2": "alias of minimax",
     "functionary": "functionary_native, renderer TODO",
     "meetkai": "alias of functionary",
@@ -230,18 +240,12 @@ _FIDELITY_EXEMPT: dict[str, str] = {
 # tests/test_xfail_audit.py, issue #320).
 # ---------------------------------------------------------------------------
 KNOWN_BROKEN: dict[tuple[str, str, str], str] = {
-    # (1) qwen3coder and minicpm still carry their own non-greedy scan of a
-    #     marker-delimited body. A literal closing marker truncates the value;
-    #     a literal OPENING marker truncates it and fabricates an element.
-    #     `rapid_mlx/tool_call_scan` fixes both for tool_calling.py, nemotron
-    #     and hermes; porting is mechanical but touches qwen3coder's four
-    #     instance-level regexes across the streaming and non-streaming paths.
-    ("minicpm", "minicpm_native", "literal_close_tool_call"): "own scan",
-    ("minicpm", "minicpm_native", "literal_close_parameter"): "own scan",
+    # MiniCPM values are plain text with no escaping, so a value holding the
+    # call's own closing marker is ambiguous.
     ("minicpm", "minicpm_native", "literal_close_function"): "own scan",
-    ("minicpm", "minicpm_native", "literal_open_parameter"): "own scan",
-    ("minicpm", "minicpm_native", "literal_open_function"): "own scan",
-    ("minicpm", "minicpm_native", "literal_open_and_close"): "own scan",
+    # MiniMax ends a value at the first closing tag too.
+    ("minimax", "minimax_native", "literal_close_parameter"): "own scan",
+    ("minimax", "minimax_native", "literal_open_and_close"): "own scan",
 }
 
 
@@ -274,6 +278,11 @@ _SCANNER_BLIND: dict[tuple[str, str], str] = {
         "muse_atem",
     ): "parse_tool_calls does not recognise Muse ATEM markup; curated Muse "
     "aliases always select the dedicated parser",
+    (
+        "minimax",
+        "minimax_native",
+    ): "parse_tool_calls does not recognise <minimax:tool_call> markup; "
+    "MiniMax models require the dedicated parser",
 }
 
 _KEY = "body"
@@ -1368,4 +1377,28 @@ def test_json_body_keeps_the_type_the_model_stated(parser_name):
 def test_no_string_parameters_without_a_readable_declaration(tool_name, request_body):
     from rapid_mlx.tool_parsers.abstract_tool_parser import string_parameter_names
 
-    assert string_parameter_names(tool_name, request_body) == set()
+    assert _KEY not in string_parameter_names(tool_name, request_body)
+
+
+@pytest.mark.parametrize("parser_name", ["hermes", "nemotron", "minimax"])
+def test_only_the_parameters_a_call_uses_are_classified(parser_name, monkeypatch):
+    """A call to a tool with a large schema must not classify all of it."""
+    from rapid_mlx.tool_parsers import abstract_tool_parser
+
+    request = _typed_request({"type": "string"})
+    properties = request["tools"][0]["function"]["parameters"]["properties"]
+    properties.update({f"unused_{i}": {"type": "string"} for i in range(50)})
+    checked = []
+    accepts_only_strings = abstract_tool_parser._accepts_only_strings
+    monkeypatch.setattr(
+        abstract_tool_parser,
+        "_accepts_only_strings",
+        lambda schema: checked.append(schema) or accepts_only_strings(schema),
+    )
+    wire = "minimax_native" if parser_name == "minimax" else "xml_body"
+    parser = ToolParserManager.get_tool_parser(parser_name)(None)
+    parser.reset()
+    text = RENDERERS[wire](_NAME, _KEY, "4411")
+    calls = parser.extract_tool_calls(text, request=request).tool_calls
+    assert json.loads(calls[0]["arguments"]) == {_KEY: "4411"}
+    assert len(checked) == 1

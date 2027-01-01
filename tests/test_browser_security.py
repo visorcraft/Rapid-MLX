@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import sys
+from types import ModuleType, SimpleNamespace
+
 import httpx
 import pytest
 from fastapi import FastAPI, WebSocket
@@ -26,6 +29,15 @@ def local_app(monkeypatch):
 
     security.install_browser_security(app, origins=[])
     return app, calls
+
+
+@pytest.mark.parametrize("suffix", ["%0A", "%0D", "%00", "%7F", "%0Ax"])
+def test_control_characters_in_path_are_refused(local_app, suffix):
+    app, calls = local_app
+    r = TestClient(app, base_url="http://localhost").get(f"/probe{suffix}")
+    assert r.status_code == 400
+    assert r.text == "Invalid request path"
+    assert calls == []
 
 
 @pytest.mark.parametrize(
@@ -336,6 +348,70 @@ def test_explicit_cors_does_not_disable_host_protection(monkeypatch):
     assert client.get("/probe", headers={"Host": "evil.example"}).status_code == 400
 
 
+_EXTENSION = "chrome-extension://" + "a" * 32
+
+
+@pytest.mark.parametrize("dedicated", [False, True])
+@pytest.mark.parametrize(
+    "allowed,origin,status",
+    [
+        (["https://a.example"], "https://a.example", 200),
+        (["https://a.example"], "https://evil.example", 403),
+        (["https://a.example"], "null", 403),
+        (["https://a.example"], "http://localhost", 200),
+        (["https://a.example"], None, 200),
+        (["chrome-extension://*"], _EXTENSION, 200),
+        (["chrome-extension://*"], _EXTENSION + ".evil.example", 403),
+        (["chrome-extension://*"], "https://evil.example", 403),
+        (["*"], "https://evil.example", 200),
+    ],
+)
+def test_allowing_one_origin_keeps_the_others_out(
+    dedicated, allowed, origin, status, monkeypatch
+):
+    """A simple POST runs without a preflight, so CORS alone cannot stop it."""
+    import rapid_mlx.server as server
+
+    app = FastAPI()
+    calls = []
+    app.post("/probe")(lambda: calls.append(True))
+    monkeypatch.setattr(security, "_configured_hosts", None)
+    monkeypatch.setattr(server, "app", app)
+    if dedicated:
+        security.install_browser_security(app, origins=allowed)
+    else:
+        server.configure_cors_from_env(allowed)
+    client = TestClient(app, base_url="http://localhost")
+    headers = {"Origin": origin} if origin else {}
+
+    response = client.post("/probe", headers=headers, content="{}")
+
+    assert response.status_code == status
+    assert calls == ([True] if status == 200 else [])
+    assert ("--cors-origins" in response.text) is (status == 403)
+
+
+def test_preflight_from_an_unlisted_origin_is_answered_by_cors(monkeypatch):
+    import rapid_mlx.server as server
+
+    app = FastAPI()
+    monkeypatch.setattr(security, "_configured_hosts", None)
+    monkeypatch.setattr(server, "app", app)
+    server.configure_cors(["https://a.example"])
+    security.install_browser_security(app, origins=["https://a.example"])
+
+    response = TestClient(app, base_url="http://localhost").options(
+        "/probe",
+        headers={
+            "Origin": "https://evil.example",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+
+    assert response.status_code == 200
+    assert "access-control-allow-origin" not in response.headers
+
+
 def test_cli_host_policy_is_shared_by_dedicated_servers(monkeypatch):
     import rapid_mlx.server as server
 
@@ -393,3 +469,61 @@ def test_host_rejection_is_actionable_and_sanitized(local_app, caplog, host, sho
         (r.levelname, r.message) for r in caplog.records if r.name == security.__name__
     ] == [("WARNING", expected)]
     assert not calls
+
+
+@pytest.mark.parametrize(
+    "arguments,headers,status",
+    [
+        ([], {}, 200),
+        ([], {"Host": "evil.example"}, 400),
+        ([], {"Origin": "https://evil.example"}, 403),
+        (["--trusted-hosts", "mac.local"], {"Host": "mac.local"}, 200),
+        (["--cors-origins", "https://a.example"], {"Origin": "https://a.example"}, 200),
+    ],
+)
+def test_module_entry_point_has_the_same_browser_defaults(
+    arguments, headers, status, monkeypatch
+):
+    """``python -m rapid_mlx.server`` used to start without either check."""
+    from rapid_mlx import cli, server
+    from rapid_mlx.config import get_config
+
+    # These two import MLX, which the Linux test machines do not have.
+    scheduler = ModuleType("rapid_mlx.scheduler")
+    scheduler.SchedulerConfig = SimpleNamespace
+    monkeypatch.setitem(sys.modules, "rapid_mlx.scheduler", scheduler)
+    turboquant = ModuleType("rapid_mlx.turboquant")
+    turboquant.resolve_turboquant_mode_default = lambda *_a, **_k: None
+    turboquant.turboquant_scheduler_kwargs = lambda *_a, **_k: {}
+    monkeypatch.setitem(sys.modules, "rapid_mlx.turboquant", turboquant)
+
+    class LoadReachedError(Exception):
+        pass
+
+    def load_model(*_args, **_kwargs):
+        raise LoadReachedError
+
+    for name in (
+        "RAPID_MLX_TRUSTED_HOSTS",
+        "RAPID_MLX_CORS_ALLOW_ORIGINS",
+        "RAPID_MLX_API_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(security, "_configured_hosts", None)
+    monkeypatch.setattr(server, "load_model", load_model)
+    monkeypatch.setattr(server, "_ensure_routing_config", lambda name: None)
+    monkeypatch.setattr(server, "_preflight_vision_runtime", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_port_preflight_or_die", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "sys.argv", ["rapid_mlx.server", "--model", "Qwen/Qwen3-7B-4bit", *arguments]
+    )
+    config = get_config()
+    saved_config, saved_server = dict(vars(config)), dict(vars(server))
+    try:
+        with pytest.raises(LoadReachedError):
+            server.main()
+        client = TestClient(server.app, base_url="http://127.0.0.1:8000")
+        assert client.get("/v1/mcp/tools", headers=headers).status_code == status
+    finally:
+        vars(config).update(saved_config)
+        vars(server).update(saved_server)

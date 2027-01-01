@@ -8,6 +8,16 @@ import pytest
 from rapid_mlx.tool_parsers import MiniMaxToolParser, ToolParserManager
 
 
+def _invoke(name, value="1"):
+    return (
+        f'<invoke name="{name}">\n<parameter name="a">{value}</parameter>\n</invoke>\n'
+    )
+
+
+def _block(*invokes):
+    return "<minimax:tool_call>\n" + "".join(invokes) + "</minimax:tool_call>\n"
+
+
 class TestMiniMaxRegistration:
     """Test that MiniMax parser is registered correctly."""
 
@@ -252,6 +262,87 @@ class TestExtractToolCalls:
         assert "empty" not in args
         assert args["real"] == "value"
 
+    @pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+    def test_declared_types_decide_how_values_are_read(self, parser, streaming):
+        """Declared strings keep the model's text; other types are still parsed."""
+        text = (
+            "<minimax:tool_call>\n"
+            '<invoke name="edit">\n'
+            '<parameter name="old">    return 1\n</parameter>\n'
+            '<parameter name="new"></parameter>\n'
+            '<parameter name="order_id">4411</parameter>\n'
+            '<parameter name="quoted">"yes"</parameter>\n'
+            '<parameter name="note">null</parameter>\n'
+            '<parameter name="count">2</parameter>\n'
+            '<parameter name="flags">["a"]</parameter>\n'
+            '<parameter name="limit"></parameter>\n'
+            "</invoke>\n"
+            "</minimax:tool_call>"
+        )
+        string = {"type": "string"}
+        properties = {
+            "old": string,
+            "new": string,
+            "order_id": string,
+            "quoted": string,
+            "note": {"anyOf": [string, {"type": "null"}]},
+            "count": {"type": "integer"},
+            "flags": {"type": "array"},
+            "limit": {"type": "integer"},
+        }
+        request = {
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "edit",
+                        "parameters": {"type": "object", "properties": properties},
+                    },
+                }
+            ]
+        }
+
+        if streaming:
+            calls = []
+            for end in range(1, len(text) + 1):
+                delta = parser.extract_tool_calls_streaming(
+                    text[: end - 1], text[:end], text[end - 1 : end], request=request
+                )
+                calls += (delta or {}).get("tool_calls", [])
+            arguments = [call["function"]["arguments"] for call in calls]
+        else:
+            result = parser.extract_tool_calls(text, request=request)
+            arguments = [call["arguments"] for call in result.tool_calls]
+
+        assert [json.loads(a) for a in arguments] == [
+            {
+                "old": "    return 1\n",
+                "new": "",
+                "order_id": "4411",
+                "quoted": '"yes"',
+                "note": None,
+                "count": 2,
+                "flags": ["a"],
+            }
+        ]
+
+    def test_truncated_empty_string_is_not_an_argument(self, parser):
+        """Output that ends right after an opening tag gives no value."""
+        request = {
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "edit",
+                        "parameters": {"properties": {"new": {"type": "string"}}},
+                    },
+                }
+            ]
+        }
+        text = '<minimax:tool_call>\n<invoke name="edit">\n<parameter name="new">'
+
+        assert not parser.extract_tool_calls(text, request=request).tools_called
+
     def test_invoke_without_params_skipped(self, parser):
         """Bare invoke with no parameters (hallucinated junk) should be skipped."""
         text = '<invoke name="hallucinated"></invoke>'
@@ -445,3 +536,62 @@ class TestStreamingExtraction:
         names = [tc["function"]["name"] for tc in emitted]
         assert "func1" in names
         assert "func2" in names
+
+    @pytest.mark.parametrize("chunk_size", [1, 7])
+    @pytest.mark.parametrize(
+        ("text", "names"),
+        [
+            pytest.param(
+                _block(_invoke("f1"), _invoke("f2")) + _block(_invoke("f3")),
+                ["f1", "f2", "f3"],
+                id="block-of-two-then-block",
+            ),
+            pytest.param(
+                _block('<invoke name="junk"></invoke>\n') + _block(_invoke("f1")),
+                ["f1"],
+                id="block-without-a-call-then-block",
+            ),
+            pytest.param(
+                _block(_invoke("f1", '[Calling tool="x" a="1"]')),
+                ["f1"],
+                id="text-format-inside-a-value",
+            ),
+            pytest.param(
+                _invoke("f1") + _invoke("f2") + _invoke("f3"),
+                ["f1", "f2", "f3"],
+                id="bare-invokes",
+            ),
+            pytest.param(
+                '<invoke name="junk"></invoke>\n' + _invoke("f1"),
+                ["f1"],
+                id="bare-junk-then-invoke",
+            ),
+            pytest.param(
+                '[Calling tool="f1" a="1"]\n[Calling tool="f2" a="1"]',
+                ["f1", "f2"],
+                id="text-format",
+            ),
+            pytest.param(
+                '[Calling tool: junk({bad})]\n[Calling tool: f1({"a": 1})]',
+                ["f1"],
+                id="text-format-junk-then-call",
+            ),
+        ],
+    )
+    def test_every_call_is_streamed_once(self, parser, text, names, chunk_size):
+        """The stream sends the calls of the whole text, each once and in order."""
+        emitted = []
+        for start in range(0, len(text), chunk_size):
+            end = start + chunk_size
+            delta = parser.extract_tool_calls_streaming(
+                previous_text=text[:start],
+                current_text=text[:end],
+                delta_text=text[start:end],
+            )
+            emitted += (delta or {}).get("tool_calls", [])
+
+        whole = parser.extract_tool_calls(text).tool_calls
+        assert [call["name"] for call in whole] == names
+        assert [(call["index"], call["function"]["name"]) for call in emitted] == list(
+            enumerate(names)
+        )

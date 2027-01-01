@@ -2,6 +2,626 @@
   "sourceLanguage" : "en",
   "version" : "1.0",
   "strings" : {
+    "Sign out" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "退出登录"
+          }
+        }
+      }
+    },
+    "Manage account" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "管理账户"
+          }
+        }
+      }
+    },
+    "Create account" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "创建账户"
+          }
+        }
+      }
+    },
+    "Not signed in" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未登录"
+          }
+        }
+      }
+    },
+    "Use cloud models" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用云端模型"
+          }
+        }
+      }
+    },
+    "Signed in on this Mac" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在这台 Mac 上登录"
+          }
+        }
+      }
+    },
+    "Credit left: %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "剩余额度：%@"
+          }
+        }
+      }
+    },
+    "less than %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不到 %@"
+          }
+        }
+      }
+    },
+    "Cloud conversations are answered by QuickSilver Pro and its model providers, not by this Mac. Only the text of conversations marked Cloud is sent." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "云端对话由 QuickSilver Pro 及其模型供应商回答，不在这台 Mac 上运行。只会发送标有“云端”的对话文字。"
+          }
+        }
+      }
+    },
+    "When off, cloud options are hidden and nothing is sent. Your cloud conversations stay readable." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭后不再显示云端选项，也不会发送任何内容。已有的云端对话仍可查看。"
+          }
+        }
+      }
+    },
+    "Sign in or create an account" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "登录或创建账户"
+          }
+        }
+      }
+    },
+    "Use cloud models without waiting for the download." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用云端模型，不用等下载。"
+          }
+        }
+      }
+    },
+    "Cloud conversations are sent to QuickSilver Pro and its model providers. Everything else stays on this Mac." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "云端对话会发送给 QuickSilver Pro 及其模型供应商，其他内容都留在这台 Mac 上。"
+          }
+        }
+      }
+    },
+    "No account needed for models on this Mac." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用本机模型不需要账户。"
+          }
+        }
+      }
+    },
+    "Rapid-MLX is local-first. Models run on your Mac, and prompts, attachments, and responses stay here unless you use an online tool such as web search or browsing, or a conversation marked Cloud. Anonymous metadata telemetry is on by default; turn it off here, with rapid-mlx telemetry off, or at https://rapidmlx.com/docs/telemetry." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rapid-MLX 优先使用本地处理。模型在你的 Mac 上运行；除非使用网页搜索或浏览等在线工具，或使用标有“云端”的对话，否则提示词、附件和回复都会留在本机。匿名元数据遥测默认开启；你可以在此处关闭，运行 rapid-mlx telemetry off，或访问 https://rapidmlx.com/docs/telemetry 了解详情。"
+          }
+        }
+      }
+    },
+    "Cloud" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "云端"
+          }
+        }
+      }
+    },
+    "Cloud conversation: sent to QuickSilver Pro and its model providers. Your other chats stay on this Mac." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "云端对话：会发给 QuickSilver Pro 及其模型服务商。其他对话仍只在这台 Mac 上。"
+          }
+        }
+      }
+    },
+    "New chat on this Mac" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用本机开新对话"
+          }
+        }
+      }
+    },
+    "Cloud answers are turned off." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "云端回答已关闭。"
+          }
+        }
+      }
+    },
+    "Finish signing in in your browser" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请在浏览器里完成登录"
+          }
+        }
+      }
+    },
+    "Your message is sent as soon as this Mac is connected." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台 Mac 连接成功后，消息会自动发出。"
+          }
+        }
+      }
+    },
+    "Sign in to use %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "登录后使用 %@"
+          }
+        }
+      }
+    },
+    "Signing up is free. Cloud models use credit." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "注册免费。云端模型会消耗额度。"
+          }
+        }
+      }
+    },
+    "Your account has credit again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "账户又有额度了。"
+          }
+        }
+      }
+    },
+    "You're out of credit" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "额度用完了"
+          }
+        }
+      }
+    },
+    "%@ is busy right now." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 现在很忙。"
+          }
+        }
+      }
+    },
+    "The cloud couldn't be reached." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂时连不上云端。"
+          }
+        }
+      }
+    },
+    "This cloud model is no longer offered." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个云端模型已不再提供。"
+          }
+        }
+      }
+    },
+    "Cloud answers aren't available yet." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "云端回答还没有开放。"
+          }
+        }
+      }
+    },
+    "This Mac's clock looks wrong." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台 Mac 的时间好像不对。"
+          }
+        }
+      }
+    },
+    "Turn on automatic date and time in System Settings, then try again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请在系统设置里打开自动设置日期与时间，然后重试。"
+          }
+        }
+      }
+    },
+    "The cloud couldn't answer this message." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "云端没能回答这条消息。"
+          }
+        }
+      }
+    },
+    "Reason: %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原因：%@"
+          }
+        }
+      }
+    },
+    "This message has no answer yet." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这条消息还没有得到回答。"
+          }
+        }
+      }
+    },
+    "The free trial credit was already used." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "免费试用额度已经用过了。"
+          }
+        }
+      }
+    },
+    "This email provider doesn't get free trial credit." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个邮箱服务商不提供免费试用额度。"
+          }
+        }
+      }
+    },
+    "Too many trials came from this network, so this account got no free credit." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个网络领取的试用太多，所以这个账户没有免费额度。"
+          }
+        }
+      }
+    },
+    "This account didn't get free trial credit." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个账户没有获得免费试用额度。"
+          }
+        }
+      }
+    },
+    "Open the page again" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新打开网页"
+          }
+        }
+      }
+    },
+    "Add credit" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "充值"
+          }
+        }
+      }
+    },
+    "Answers come from the cloud, not from this Mac." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "由云端回答，不在这台 Mac 上运行。"
+          }
+        }
+      }
+    },
+    "Message %@…" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "给 %@ 发消息…"
+          }
+        }
+      }
+    },
+    "Cloud conversations are text only for now." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "云端对话目前只支持文字。"
+          }
+        }
+      }
+    },
+    "Cloud conversations are text only for now. Remove the attachments to send." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "云端对话目前只支持文字。请移除附件后再发送。"
+          }
+        }
+      }
+    },
+    "No answer arrived." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有收到回答。"
+          }
+        }
+      }
+    },
+    "The answer was interrupted." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "回答中断了。"
+          }
+        }
+      }
+    },
+    "The answer reached its length limit. Ask it to continue." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "回答到了长度上限。可以让它继续。"
+          }
+        }
+      }
+    },
+    "Sign in" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "登录"
+          }
+        }
+      }
+    },
+    "Uses %@, already on this Mac." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将使用本机已有的 %@。"
+          }
+        }
+      }
+    },
+    "Downloads %@ in the background. You can type right away." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 会在后台下载，现在就可以开始输入。"
+          }
+        }
+      }
+    },
+    "Downloads %@ (%@) in the background. You can type right away." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@（%2$@）会在后台下载，现在就可以开始输入。"
+          }
+        }
+      }
+    },
+    "Opening your first chat. You can type now." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在打开第一个对话，现在就可以输入。"
+          }
+        }
+      }
+    },
+    "Send when ready" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "就绪后发送"
+          }
+        }
+      }
+    },
+    "Your message sends when the model is ready." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型就绪后会自动发送这条消息。"
+          }
+        }
+      }
+    },
+    "Don't send yet" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "先不发送"
+          }
+        }
+      }
+    },
+    "End" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "结束"
+          }
+        }
+      }
+    },
+    "End the voice conversation" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "结束语音对话"
+          }
+        }
+      }
+    },
+    "I ran “%@” and it failed with this error: %@." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "我运行了“%1$@”，出现了这个错误：%2$@。"
+          }
+        }
+      }
+    },
+    "Read aloud" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "朗读"
+          }
+        }
+      }
+    },
+    "Send or clear your message to start a voice conversation" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "先发送或清空输入框，再开始语音对话"
+          }
+        }
+      }
+    },
+    "Stop reading" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止朗读"
+          }
+        }
+      }
+    },
+    "Talk with the model: it answers out loud and listens again" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "和模型对话：它会读出回复，然后继续听你说"
+          }
+        }
+      }
+    },
     "Text appears as soon as you stop talking. Included with Rapid, nothing to download." : {
       "localizations" : {
         "zh-Hans" : {
@@ -48,6 +668,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在添加%@…"
+          }
+        }
+      }
+    },
+    "%@ (line %lld)" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@（第 %2$lld 行）"
           }
         }
       }
@@ -102,22 +732,42 @@
         }
       }
     },
-    "Stop and keep the text" : {
+    "Stop and send" : {
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "停止并保留文字"
+            "value" : "停止并发送"
           }
         }
       }
     },
-    "Finish voice input" : {
+    "I have a question for you on the screen." : {
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "结束语音输入"
+            "value" : "有个问题需要你在屏幕上回答。"
+          }
+        }
+      }
+    },
+    "This reply has nothing to read aloud." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这条回复没有可以朗读的内容。"
+          }
+        }
+      }
+    },
+    "Voice conversation" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "语音对话"
           }
         }
       }
@@ -599,6 +1249,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Rapid 需要权限才能读取 %@ 上的模型"
+          }
+        }
+      }
+    },
+    "The page also loads a file from the internet, which isn't available here." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "页面还从网络加载了文件，而这里无法联网加载。"
           }
         }
       }
@@ -1639,6 +2299,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "提示词处理批次大小"
+          }
+        }
+      }
+    },
+    "Make another with the same prompt" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用同样的描述再来一张"
           }
         }
       }
@@ -3733,16 +4403,6 @@
         }
       }
     },
-    "Continue setup" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "继续设置"
-          }
-        }
-      }
-    },
     "Copied %@ setup" : {
       "localizations" : {
         "zh-Hans" : {
@@ -3909,6 +4569,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "无法加载"
+          }
+        }
+      }
+    },
+    "Couldn't load the image from %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法加载来自 %@ 的图片"
+          }
+        }
+      }
+    },
+    "Load image from %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加载来自 %@ 的图片"
           }
         }
       }
@@ -5439,16 +6119,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "闲置模型会被卸载，本地 API 保持在线，下一次请求会重新载入。旧版运行时可能需要停止服务器以释放闲置模型。"
-          }
-        }
-      }
-    },
-    "Get started" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "开始使用"
           }
         }
       }
@@ -7037,6 +7707,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此模型所需的内存超过本机容量。"
+          }
+        }
+      }
+    },
+    "This page has an error: %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "页面出错：%@"
           }
         }
       }
@@ -11974,16 +12654,6 @@
         }
       }
     },
-    "Continue setup — choose your first model" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "继续设置：选择你的第一个模型"
-          }
-        }
-      }
-    },
     "Conversation System Prompt" : {
       "localizations" : {
         "zh-Hans" : {
@@ -13140,6 +13810,16 @@
         }
       }
     },
+    "Fix it and reply with the complete corrected page as one HTML file that loads nothing from the internet." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请修复，并回复完整的修正后页面：单个 HTML 文件，不从网络加载任何内容。"
+          }
+        }
+      }
+    },
     "Fix transcription" : {
       "localizations" : {
         "zh-Hans" : {
@@ -13346,16 +14026,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "获取 %@ 密钥"
-          }
-        }
-      }
-    },
-    "Get started — choose your first model" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "开始使用：选择你的第一个模型"
           }
         }
       }
@@ -25976,6 +26646,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "切换到 Qwen 3.5 4B"
+          }
+        }
+      }
+    },
+    "Ask for a fix" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "让模型修复"
           }
         }
       }
