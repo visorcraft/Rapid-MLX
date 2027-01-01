@@ -353,7 +353,7 @@ def configure_default_mongrelkv_page_cache(
     *,
     immutable_page_cache: bool = False,
     hydrated_cache_max_entries: int = 16,
-    hydrated_cache_max_bytes: int = 256 * 1024 * 1024,
+    hydrated_cache_max_bytes: int = 2 * 1024 * 1024 * 1024,
 ) -> Any:
     """Configure and replace the process-wide default MongrelKVPageCache."""
     global _DEFAULT_PAGE_CACHE
