@@ -14,9 +14,12 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 import errno
 import hashlib
+import inspect
 import os
 from pathlib import Path
+import re
 import stat
+import sys
 import threading
 import time
 from typing import Any
@@ -37,6 +40,102 @@ except ImportError:
     RotatingKVCache = None  # type: ignore[assignment,misc]
     HAS_MLX = False
 
+try:
+    from mlx_vlm.models import cache as _vlm_cache
+except ImportError:
+    _vlm_cache = None
+
+try:
+    from .models.mlx_vlm_vendored import cache as _vendored_vlm_cache
+except ImportError:
+    _vendored_vlm_cache = None
+
+_KV_CACHE_TYPES: tuple[type, ...] = tuple(
+    t
+    for t in (
+        KVCache,
+        getattr(_vlm_cache, "KVCache", None) if _vlm_cache is not None else None,
+        getattr(_vendored_vlm_cache, "KVCache", None)
+        if _vendored_vlm_cache is not None
+        else None,
+    )
+    if t is not None
+)
+_ROTATING_KV_CACHE_TYPES: tuple[type, ...] = tuple(
+    t
+    for t in (
+        RotatingKVCache,
+        getattr(_vlm_cache, "RotatingKVCache", None)
+        if _vlm_cache is not None
+        else None,
+        getattr(_vendored_vlm_cache, "RotatingKVCache", None)
+        if _vendored_vlm_cache is not None
+        else None,
+    )
+    if t is not None
+)
+_ARRAYS_CACHE_TYPES: tuple[type, ...] = tuple(
+    t
+    for t in (
+        ArraysCache,
+        getattr(_vlm_cache, "ArraysCache", None) if _vlm_cache is not None else None,
+        getattr(_vendored_vlm_cache, "ArraysCache", None)
+        if _vendored_vlm_cache is not None
+        else None,
+    )
+    if t is not None
+)
+_CACHE_LIST_TYPES: tuple[type, ...] = tuple(
+    t
+    for t in (
+        CacheList,
+        getattr(_vlm_cache, "CacheList", None) if _vlm_cache is not None else None,
+        getattr(_vendored_vlm_cache, "CacheList", None)
+        if _vendored_vlm_cache is not None
+        else None,
+    )
+    if t is not None
+)
+
+
+def _mro_matches_vlm_cache(entry: Any, cls_name: str) -> bool:
+    for cls in type(entry).__mro__:
+        if cls.__name__ == cls_name:
+            mod = cls.__module__
+            if mod == "mlx_vlm.models.cache" or mod.endswith(".mlx_vlm_vendored.cache"):
+                return True
+    return False
+
+
+def _is_rotating_kv_cache(entry: Any) -> bool:
+    return isinstance(entry, _ROTATING_KV_CACHE_TYPES) or _mro_matches_vlm_cache(
+        entry, "RotatingKVCache"
+    )
+
+
+def _is_plain_kv_cache(entry: Any) -> bool:
+    if _is_rotating_kv_cache(entry):
+        return False
+    return isinstance(entry, _KV_CACHE_TYPES) or _mro_matches_vlm_cache(
+        entry, "KVCache"
+    )
+
+
+def _is_any_kv_cache(entry: Any) -> bool:
+    return _is_plain_kv_cache(entry) or _is_rotating_kv_cache(entry)
+
+
+def _is_arrays_cache(entry: Any) -> bool:
+    return isinstance(entry, _ARRAYS_CACHE_TYPES) or _mro_matches_vlm_cache(
+        entry, "ArraysCache"
+    )
+
+
+def _is_cache_list(entry: Any) -> bool:
+    return isinstance(entry, _CACHE_LIST_TYPES) or _mro_matches_vlm_cache(
+        entry, "CacheList"
+    )
+
 from .api.models import MongrelKVRequestOptions
 
 try:
@@ -47,6 +146,9 @@ try:
         HYBRID_FLAG_RECURRENT_QUANT_INT8_G32,
         HYBRID_STATE_PAGE_VERSION_V1,
         HYBRID_STATE_PAGE_VERSION_V2,
+        MAX_DECODED_BYTES,
+        MAX_HYBRID_PAGE_BYTES,
+        MAX_MONGREL_KV_BLOB_BYTES,
         MHSP_INDEXER_RING_ENTRIES,
         MHSP_LAYER_TYPE_GDN,
         MHSP_LAYER_TYPE_MTP,
@@ -56,7 +158,10 @@ try:
         MHSP_PRESENCE_GDN,
         MHSP_PRESENCE_INDEXER,
         MHSP_PRESENCE_KV,
+        MLA_B512_HEAD_DIM,
+        MLA_B512_ROT_DIM,
         SCOPE_LAYERS,
+        SCOPE_TO_WIRE_ID,
         CascadeAttnLayer,
         CascadeHeader,
         CascadeKvType,
@@ -77,17 +182,24 @@ try:
         Qwen4LayerRow,
         Qwen4LayerState,
         Qwen4StatePage,
+        block_fwht_512_f32_last_dim,
         compute_mongrelkv_cache_key,
+        dequantize_mkkv_layer_kv,
         encode_chsp,
         encode_hybrid_kv_tensor,
         encode_mhsp,
         encode_mkkv_v1,
         encode_mkkv_v2,
+        expected_mkkv_layer_kv_lengths,
         extract_chat_system_prompt,
+        fwht_f32_last_dim,
+        is_mla_scope,
         load_mongrelkv_page,
         parse_mongrelkv_page,
         parse_mongrelkv_page_metadata,
+        quantize_mkkv_layer_kv,
         rebase_partial_rope_keys,
+        resolve_mongrelkv_page_path,
         validate_hybrid_kv_bytes,
         verify_effective_system_prompt,
         verify_local_model_base_fingerprint,
@@ -128,6 +240,9 @@ except ImportError:
     HYBRID_FLAG_RECURRENT_QUANT_INT8_G32 = 0x0002
     HYBRID_STATE_PAGE_VERSION_V1 = 1
     HYBRID_STATE_PAGE_VERSION_V2 = 2
+    MAX_DECODED_BYTES = 4 * 1024 * 1024 * 1024
+    MAX_HYBRID_PAGE_BYTES = 1 * 1024 * 1024 * 1024
+    MAX_MONGREL_KV_BLOB_BYTES = 1 * 1024 * 1024 * 1024
     MHSP_INDEXER_RING_ENTRIES = 64
     MHSP_LAYER_TYPE_GDN = 1
     MHSP_LAYER_TYPE_MTP = 3
@@ -137,7 +252,10 @@ except ImportError:
     MHSP_PRESENCE_GDN = 0x04
     MHSP_PRESENCE_INDEXER = 0x02
     MHSP_PRESENCE_KV = 0x01
+    MLA_B512_HEAD_DIM = 576
+    MLA_B512_ROT_DIM = 512
     SCOPE_LAYERS = {}
+    SCOPE_TO_WIRE_ID = {}
     CascadeAttnLayer = None
     CascadeHeader = None
     CascadeKvType = None
@@ -158,17 +276,24 @@ except ImportError:
     Qwen4LayerRow = None
     Qwen4LayerState = None
     Qwen4StatePage = None
+    block_fwht_512_f32_last_dim = None
     compute_mongrelkv_cache_key = None
+    dequantize_mkkv_layer_kv = None
     encode_chsp = None
     encode_hybrid_kv_tensor = None
     encode_mhsp = None
     encode_mkkv_v1 = None
     encode_mkkv_v2 = None
+    expected_mkkv_layer_kv_lengths = None
     extract_chat_system_prompt = None
+    fwht_f32_last_dim = None
+    is_mla_scope = None
     load_mongrelkv_page = None
     parse_mongrelkv_page = None
     parse_mongrelkv_page_metadata = None
+    quantize_mkkv_layer_kv = None
     rebase_partial_rope_keys = None
+    resolve_mongrelkv_page_path = None
     validate_hybrid_kv_bytes = None
     verify_effective_system_prompt = None
     verify_local_model_base_fingerprint = None
@@ -183,7 +308,20 @@ MONGRELKV_SALT_PREFIX = "mongrelkv:"
 STANDARD_SALT_PREFIX = "standard:"
 MAX_HMAC_KEY_BYTES = 4096
 GENERIC_GLOBAL_SCOPE = "generic_global"
+GENERIC_MLA_SCOPE = "generic_mla"
 MAX_GENERIC_GLOBAL_LAYERS = 64
+DEFAULT_HYDRATED_CACHE_MAX_ENTRIES = 16
+DEFAULT_HYDRATED_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024
+DEFAULT_PATH_META_CACHE_MAX_ENTRIES = 1024
+DEFAULT_PATH_META_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_MAX_CONFIGURABLE_BYTE_LIMIT = min(1 << 40, sys.maxsize - 1)
+_POSITIVE_INT_RE = re.compile(r"^[0-9]+$")
+_BLOB_LIMIT_OVERRIDE_HINT = (
+    "set MONGRELKV_MAX_BLOB_BYTES or pass max_blob_bytes=... to override"
+)
+_DECODED_LIMIT_OVERRIDE_HINT = (
+    "set MONGRELKV_MAX_DECODED_BYTES or pass max_decoded_bytes=... to override"
+)
 _DISABLED_EFFORTS = frozenset({"none", "off"})
 _DISABLED_THINKING_MODES = frozenset({"disabled", "off", "none"})
 _BUDGET_KEYS = (
@@ -196,6 +334,141 @@ _BUDGET_KEYS = (
     "max_thinking_tokens",
     "budget_tokens",
 )
+
+
+def _resolve_positive_byte_limit(
+    explicit: int | None,
+    env_names: Sequence[str],
+    default: int,
+    *,
+    param_name: str,
+) -> int:
+    """Resolve a positive byte cap from explicit kwarg > env var > default (fail closed)."""
+    if explicit is not None:
+        if (
+            isinstance(explicit, bool)
+            or not isinstance(explicit, int)
+            or explicit <= 0
+            or explicit > _MAX_CONFIGURABLE_BYTE_LIMIT
+        ):
+            raise MongrelKVValidationError(
+                f"{param_name} must be a positive integer <= {_MAX_CONFIGURABLE_BYTE_LIMIT}, "
+                f"got {explicit!r}"
+            )
+        return int(explicit)
+
+    resolved_env: tuple[str, int] | None = None
+    for name in env_names:
+        raw = os.environ.get(name)
+        if raw is None:
+            continue
+        if not _POSITIVE_INT_RE.fullmatch(raw):
+            raise MongrelKVValidationError(
+                f"Invalid {name}={raw!r}: expected a positive integer byte count"
+            )
+        if len(raw) > 64 or len(raw.lstrip("0")) > 20:
+            raise MongrelKVValidationError(
+                f"Invalid {name}={raw[:32]!r}...: must be in 1..={_MAX_CONFIGURABLE_BYTE_LIMIT}"
+            )
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise MongrelKVValidationError(
+                f"Invalid {name}={raw[:32]!r}: expected a positive integer byte count"
+            ) from exc
+        if val <= 0 or val > _MAX_CONFIGURABLE_BYTE_LIMIT:
+            raise MongrelKVValidationError(
+                f"Invalid {name}={raw!r}: must be in 1..={_MAX_CONFIGURABLE_BYTE_LIMIT}"
+            )
+        if resolved_env is not None and resolved_env[1] != val:
+            raise MongrelKVValidationError(
+                f"Conflicting byte limit env vars {resolved_env[0]}={resolved_env[1]} "
+                f"and {name}={val}"
+            )
+        resolved_env = (name, val)
+
+    if resolved_env is not None:
+        return resolved_env[1]
+
+    if (
+        isinstance(default, bool)
+        or not isinstance(default, int)
+        or default <= 0
+        or default > _MAX_CONFIGURABLE_BYTE_LIMIT
+    ):
+        raise MongrelKVValidationError(
+            f"{param_name} default must be a positive integer <= {_MAX_CONFIGURABLE_BYTE_LIMIT}, "
+            f"got {default!r}"
+        )
+    return int(default)
+
+
+def resolve_max_blob_bytes(max_blob_bytes: int | None = None) -> int:
+    """Resolve effective MKKV blob byte cap (kwarg > MONGRELKV_MAX_BLOB_BYTES > default)."""
+    return _resolve_positive_byte_limit(
+        max_blob_bytes,
+        ("MONGRELKV_MAX_BLOB_BYTES", "MLX_MONGRELKV_MAX_BLOB_BYTES"),
+        int(MAX_MONGREL_KV_BLOB_BYTES),
+        param_name="max_blob_bytes",
+    )
+
+
+def resolve_max_decoded_bytes(max_decoded_bytes: int | None = None) -> int:
+    """Resolve effective MKKV decoded FP32 byte cap (kwarg > MONGRELKV_MAX_DECODED_BYTES > default)."""
+    return _resolve_positive_byte_limit(
+        max_decoded_bytes,
+        ("MONGRELKV_MAX_DECODED_BYTES", "MLX_MONGRELKV_MAX_DECODED_BYTES"),
+        int(MAX_DECODED_BYTES),
+        param_name="max_decoded_bytes",
+    )
+
+
+def _blob_limit_override_hint(required_bytes: int | None = None) -> str:
+    if required_bytes is not None:
+        if required_bytes > _MAX_CONFIGURABLE_BYTE_LIMIT:
+            return f"exceeds hard maximum {_MAX_CONFIGURABLE_BYTE_LIMIT} bytes"
+        return (
+            f"set MONGRELKV_MAX_BLOB_BYTES to at least {required_bytes} "
+            f"or pass max_blob_bytes={required_bytes} to override"
+        )
+    return _BLOB_LIMIT_OVERRIDE_HINT
+
+
+def _decoded_limit_override_hint(required_bytes: int | None = None) -> str:
+    if required_bytes is not None:
+        if required_bytes > _MAX_CONFIGURABLE_BYTE_LIMIT:
+            return f"exceeds hard maximum {_MAX_CONFIGURABLE_BYTE_LIMIT} bytes"
+        return (
+            f"set MONGRELKV_MAX_DECODED_BYTES to at least {required_bytes} "
+            f"or pass max_decoded_bytes={required_bytes} to override"
+        )
+    return _DECODED_LIMIT_OVERRIDE_HINT
+
+
+def _format_ceiling_error(
+    msg: str,
+    override_hint: str | Callable[[int | None], str] | None,
+    *,
+    required_bytes: int | None = None,
+) -> str:
+    if override_hint:
+        hint = (
+            override_hint(required_bytes)
+            if callable(override_hint)
+            else override_hint
+        )
+        if hint:
+            return f"{msg} ({hint})"
+    return msg
+
+
+def _mkkv_page_decoded_fp32_bytes(page: Any) -> int:
+    """Exact worst-case expanded FP32 byte size of an MKKV page (1 plane for MLA, 2 for K+V)."""
+    planes = 1 if getattr(page, "is_mla", False) else 2
+    return sum(
+        int(page.n_tokens) * int(page.n_kv_heads) * int(lv.head_dim) * planes * 4
+        for lv in page.layers
+    )
 
 
 def load_hmac_key_file(path: str | Path) -> bytes:
@@ -281,6 +554,7 @@ class MongrelKVCapabilities:
     swa_layers: tuple[int, ...] = ()
     gdn_layers: tuple[int, ...] = ()
     mamba2_layers: tuple[int, ...] = ()
+    mla_layers: tuple[int, ...] = ()
     ple_layer_index: int | None = None
     supported_mkkv_scopes: tuple[str, ...] = ()
 
@@ -299,6 +573,7 @@ class MongrelKVCapabilities:
             "swa_layers": list(self.swa_layers),
             "gdn_layers": list(self.gdn_layers),
             "mamba2_layers": list(self.mamba2_layers),
+            "mla_layers": list(self.mla_layers),
             "ple_layer_index": self.ple_layer_index,
             "supported_mkkv_scopes": list(self.supported_mkkv_scopes),
         }
@@ -320,6 +595,8 @@ class PreparedMongrelKVInjection:
     policy_digest: str = ""
     model_key: Any = None
     page_cache: Any = None
+    max_blob_bytes: int | None = None
+    max_decoded_bytes: int | None = None
 
     @property
     def page(self) -> Any:
@@ -338,6 +615,18 @@ _DEFAULT_PAGE_CACHE_LOCK = threading.Lock()
 _DEFAULT_PAGE_CACHE: Any = None
 
 
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if kwarg in sig.parameters:
+        return True
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
 def get_default_mongrelkv_page_cache() -> Any:
     """Return the process-wide default bounded MongrelKVPageCache (immutable_page_cache=False)."""
     global _DEFAULT_PAGE_CACHE
@@ -349,31 +638,156 @@ def get_default_mongrelkv_page_cache() -> Any:
         return _DEFAULT_PAGE_CACHE
 
 
+def _parse_bool_env(names: Sequence[str], default: bool = False) -> bool:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is None or not raw.strip():
+            continue
+        low = raw.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def _page_decoded_fp32_bytes(page: Any) -> int:
+    """Exact worst-case materialized FP32/i32 byte size for MKKV, MHSP, or CHSP pages."""
+    if isinstance(page, MongrelKVPage):
+        return _mkkv_page_decoded_fp32_bytes(page)
+    if isinstance(page, Qwen4StatePage):
+        hdr = page.header
+        n_pos = int(page.envelope.n_pos)
+        total = (hdr.ple_conv_elements() + hdr.nextn_elements()) * 4 + n_pos * 4
+        for layer in page.layers:
+            row = layer.row
+            if row.presence & MHSP_PRESENCE_KV:
+                total += 2 * hdr.kv_f32_bytes(n_pos)
+            if (row.presence & MHSP_PRESENCE_INDEXER) and hdr.idx_hd > 0:
+                total += (MHSP_INDEXER_RING_ENTRIES + int(row.n_pool)) * hdr.idx_hd * 4
+            if row.presence & MHSP_PRESENCE_CONV:
+                total += hdr.gdn_conv_elements() * 4
+            if row.presence & MHSP_PRESENCE_GDN:
+                total += hdr.gdn_state_elements() * 4
+        return total
+    if isinstance(page, CascadeStatePage):
+        hdr = page.header
+        n_pos = int(page.envelope.n_pos)
+        total = (
+            hdr.n_attn * 2 * hdr.attn_f32_tensor_bytes(n_pos)
+            + hdr.n_mamba * (hdr.conv_elements() + hdr.ssm_elements()) * 4
+        )
+        if hdr.last_hidden_valid:
+            total += hdr.hidden * 4
+        return total
+    return 0
+
+
+def _precheck_encode_mkkv_caps(
+    *,
+    version: int,
+    scope: str,
+    n_tokens: int,
+    n_kv_heads: int,
+    layers_kv: Mapping[int, tuple[np.ndarray, np.ndarray | None]],
+    layer_quants: Mapping[int, Any],
+    eff_max_blob: int,
+    eff_max_decoded: int,
+) -> None:
+    """Enforce exact decoded and wire byte ceilings before calling any MKKV encoder."""
+    is_mla = scope == GENERIC_MLA_SCOPE
+    planes = 1 if is_mla else 2
+    desc_bytes = 22 if version == 1 else 24
+    total_decoded = 0
+    total_wire = 20
+    for lid, (k_arr, _) in layers_kv.items():
+        hd = int(np.asarray(k_arr).shape[-1])
+        total_decoded += n_tokens * n_kv_heads * hd * planes * 4
+        lq = layer_quants[lid]
+        if callable(expected_mkkv_layer_kv_lengths):
+            kd, vd, ks, vs = expected_mkkv_layer_kv_lengths(
+                scope, lq, n_tokens, n_kv_heads, hd
+            )
+            total_wire += desc_bytes + kd + vd + ks + vs
+    if total_decoded > eff_max_decoded:
+        raise MongrelKVValidationError(
+            _format_ceiling_error(
+                f"MKKV decoded FP32 size {total_decoded} exceeds {eff_max_decoded} bytes",
+                _decoded_limit_override_hint(total_decoded),
+            )
+        )
+    if callable(expected_mkkv_layer_kv_lengths) and total_wire > eff_max_blob:
+        raise MongrelKVValidationError(
+            _format_ceiling_error(
+                f"MKKV wire blob size {total_wire} exceeds {eff_max_blob} bytes",
+                _blob_limit_override_hint(total_wire),
+            )
+        )
+
+
 def configure_default_mongrelkv_page_cache(
     *,
     immutable_page_cache: bool = False,
-    hydrated_cache_max_entries: int = 16,
-    hydrated_cache_max_bytes: int = 2 * 1024 * 1024 * 1024,
+    strict_disk_reverify: bool | None = None,
+    path_meta_cache_max_entries: int = DEFAULT_PATH_META_CACHE_MAX_ENTRIES,
+    path_meta_cache_max_bytes: int = DEFAULT_PATH_META_CACHE_MAX_BYTES,
+    hydrated_cache_max_entries: int = DEFAULT_HYDRATED_CACHE_MAX_ENTRIES,
+    hydrated_cache_max_bytes: int = DEFAULT_HYDRATED_CACHE_MAX_BYTES,
 ) -> Any:
     """Configure and replace the process-wide default MongrelKVPageCache."""
     global _DEFAULT_PAGE_CACHE
     if MongrelKVPageCache is None:
         return None
-    cache = MongrelKVPageCache(
-        immutable_page_cache=immutable_page_cache,
-        hydrated_cache_max_entries=hydrated_cache_max_entries,
-        hydrated_cache_max_bytes=hydrated_cache_max_bytes,
+    eff_strict = (
+        strict_disk_reverify
+        if strict_disk_reverify is not None
+        else _parse_bool_env(
+            ("MONGRELKV_STRICT_DISK_REVERIFY", "MLX_MONGRELKV_STRICT_DISK_REVERIFY"),
+            False,
+        )
     )
+    kwargs: dict[str, Any] = {
+        "immutable_page_cache": immutable_page_cache,
+        "hydrated_cache_max_entries": hydrated_cache_max_entries,
+        "hydrated_cache_max_bytes": hydrated_cache_max_bytes,
+    }
+    if _callable_accepts_kwarg(MongrelKVPageCache.__init__, "strict_disk_reverify"):
+        kwargs["strict_disk_reverify"] = strict_disk_reverify
+    elif eff_strict is True:
+        raise MongrelKVCompatibilityError(
+            "strict_disk_reverify=True is not supported by the installed MongrelKVPageCache; "
+            "upgrade mongrelkv-mlx"
+        )
+    if _callable_accepts_kwarg(
+        MongrelKVPageCache.__init__, "path_meta_cache_max_entries"
+    ):
+        kwargs["path_meta_cache_max_entries"] = path_meta_cache_max_entries
+    if _callable_accepts_kwarg(
+        MongrelKVPageCache.__init__, "path_meta_cache_max_bytes"
+    ):
+        kwargs["path_meta_cache_max_bytes"] = path_meta_cache_max_bytes
+    cache = MongrelKVPageCache(**kwargs)
     with _DEFAULT_PAGE_CACHE_LOCK:
         _DEFAULT_PAGE_CACHE = cache
     return cache
+
+
+def get_mongrelkv_cache_stats(page_cache: Any = None) -> dict[str, dict[str, int]]:
+    """Return bounded LRU and stat fast-path telemetry for the active MongrelKVPageCache."""
+    cache = page_cache if page_cache is not None else get_default_mongrelkv_page_cache()
+    if cache is None:
+        return {}
+    getter = getattr(cache, "get_cache_stats", None)
+    if callable(getter):
+        return getter()
+    return {}
 
 
 def is_complete_pure_gqa_mongrelkv(model: Any, page: Any) -> bool:
     """Return True iff `page` is a complete pure-GQA MKKV page covering every concrete layer."""
     if not HAS_MONGRELKV or not isinstance(page, MongrelKVPage):
         return False
-    if page.has_local_layers:
+    if page.has_local_layers or getattr(page, "is_mla", False):
         return False
     caps = describe_rapid_mongrelkv_capabilities(model)
     if (
@@ -382,6 +796,7 @@ def is_complete_pure_gqa_mongrelkv(model: Any, page: Any) -> bool:
         or caps.swa_layers
         or caps.gdn_layers
         or caps.mamba2_layers
+        or caps.mla_layers
         or caps.concrete_layers <= 0
         or len(caps.global_layers) != caps.concrete_layers
     ):
@@ -1022,22 +1437,46 @@ def _extract_captured_token_origin(loaded: Any) -> int:
     return origin
 
 
+def _iter_dtype_candidate_modules(model: Any) -> list[Any]:
+    """Return candidate submodules supporting mlx-lm LLMs, VLMs, SharedTextModel, and adapters."""
+    candidates: list[Any] = []
+    seen: set[int] = set()
+
+    def _add(obj: Any) -> None:
+        if obj is not None and id(obj) not in seen:
+            seen.add(id(obj))
+            candidates.append(obj)
+
+    for root in (
+        getattr(model, "_language_model", None),
+        getattr(model, "language_model", None),
+        getattr(model, "_model", None),
+        model,
+        getattr(model, "_vlm_model", None),
+    ):
+        if root is None:
+            continue
+        for attr in ("model", "backbone"):
+            sub = getattr(root, attr, None)
+            if sub is not None:
+                _add(sub)
+                lm = getattr(sub, "language_model", None)
+                _add(lm)
+                _add(getattr(lm, "model", None))
+        _add(root)
+    return candidates
+
+
 def _resolve_model_layers(model: Any) -> Sequence[Any] | None:
+    if model is None:
+        return None
     layers = getattr(model, "layers", None)
     if layers is not None:
         return layers
-    for attr in ("model", "backbone"):
-        sub = getattr(model, attr, None)
-        if sub is None:
-            continue
-        sub_layers = getattr(sub, "layers", None)
+    for obj in _iter_dtype_candidate_modules(model):
+        sub_layers = getattr(obj, "layers", None)
         if sub_layers is not None:
             return sub_layers
-        lm = getattr(sub, "language_model", None)
-        if lm is not None:
-            lm_layers = getattr(lm, "layers", None)
-            if lm_layers is not None:
-                return lm_layers
     return None
 
 
@@ -1045,19 +1484,27 @@ def _infer_model_dtype_name_pure(model: Any) -> str:
     """Read weight dtype metadata without triggering any MLX array op or Metal eval."""
     if model is None:
         return "float32"
-    candidates = []
-    for attr in ("model", "backbone"):
-        sub = getattr(model, attr, None)
-        if sub is not None:
-            candidates.append(sub)
-            lm = getattr(sub, "language_model", None)
-            if lm is not None:
-                candidates.append(lm)
-    candidates.append(model)
-    for obj in candidates:
-        for emb_name in ("embed_tokens", "embeddings"):
-            emb = getattr(obj, emb_name, None)
-            w = getattr(emb, "weight", None)
+    for obj in _iter_dtype_candidate_modules(model):
+        for attr_name in ("embed_tokens", "embeddings", "norm", "norm_f"):
+            mod = getattr(obj, attr_name, None)
+            if mod is None:
+                continue
+            # QuantizedEmbedding packs weights as uint32; scales carries compute dtype.
+            for param_name in ("scales", "weight"):
+                w = getattr(mod, param_name, None)
+                dt = getattr(w, "dtype", None)
+                if dt is not None:
+                    s = str(dt)
+                    if "float16" in s and "bfloat16" not in s:
+                        return "float16"
+                    if "bfloat16" in s:
+                        return "bfloat16"
+                    if "float32" in s:
+                        return "float32"
+    layers = _resolve_model_layers(model)
+    if layers:
+        for norm_attr in ("input_layernorm", "post_attention_layernorm"):
+            w = getattr(getattr(layers[0], norm_attr, None), "weight", None)
             dt = getattr(w, "dtype", None)
             if dt is not None:
                 s = str(dt)
@@ -1067,18 +1514,36 @@ def _infer_model_dtype_name_pure(model: Any) -> str:
                     return "bfloat16"
                 if "float32" in s:
                     return "float32"
+    return "float32"
+
+
+def _infer_model_dtype(model: Any) -> Any:
+    """Infer MLX floating dtype across raw LLMs, VLMs, SharedTextModel, and QuantizedEmbedding."""
+    if not HAS_MLX or mx is None:
+        return np.float32
+    if model is None:
+        return mx.float32
+    float_dtypes = (mx.float32, mx.float16, mx.bfloat16)
+    for obj in _iter_dtype_candidate_modules(model):
+        for emb_name in ("embed_tokens", "embeddings"):
+            emb = getattr(obj, emb_name, None)
+            if emb is None:
+                continue
+            for param_name in ("scales", "weight"):
+                w = getattr(emb, param_name, None)
+                if isinstance(w, mx.array) and w.dtype in float_dtypes:
+                    return w.dtype
         norm = getattr(obj, "norm", None) or getattr(obj, "norm_f", None)
         w = getattr(norm, "weight", None)
-        dt = getattr(w, "dtype", None)
-        if dt is not None:
-            s = str(dt)
-            if "float16" in s and "bfloat16" not in s:
-                return "float16"
-            if "bfloat16" in s:
-                return "bfloat16"
-            if "float32" in s:
-                return "float32"
-    return "float32"
+        if isinstance(w, mx.array) and w.dtype in float_dtypes:
+            return w.dtype
+    layers = _resolve_model_layers(model)
+    if layers:
+        for norm_attr in ("input_layernorm", "post_attention_layernorm"):
+            w = getattr(getattr(layers[0], norm_attr, None), "weight", None)
+            if isinstance(w, mx.array) and w.dtype in float_dtypes:
+                return w.dtype
+    return mx.float32
 
 
 def _validate_hybrid_kv_wire(
@@ -1150,7 +1615,20 @@ def _resolve_rapid_layer_rope_params(
         raise MongrelKVCompatibilityError(
             f"Layer {layer_idx} has no attention module for RoPE rebasing"
         )
-    cfg = getattr(attn, "config", None) or getattr(model, "args", None)
+    lm = (
+        getattr(model, "_language_model", None)
+        or getattr(model, "language_model", None)
+        or getattr(model, "_model", None)
+    )
+    cfg = (
+        getattr(attn, "config", None)
+        or getattr(attn, "args", None)
+        or getattr(lm, "config", None)
+        or getattr(lm, "args", None)
+        or getattr(getattr(model, "args", None), "text_config", None)
+        or getattr(model, "args", None)
+        or getattr(model, "config", None)
+    )
     model_type = str(
         getattr(model, "model_type", "")
         or getattr(cfg, "model_type", "")
@@ -1270,7 +1748,25 @@ def _resolve_rapid_layer_rope_params(
 
 
 def _check_runtime_compatibility(engine: Any) -> None:
-    """Fail closed if live KV quantization or speculative decoding is active."""
+    """Fail closed if diffusion, MLLM-only, live KV quantization, or speculative decoding is active."""
+    if (
+        getattr(engine, "is_text_diffusion", False) is True
+        or getattr(engine, "_diffusion_family", None) is not None
+        or getattr(engine, "diffusion_family", None) is not None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="MongrelKV injection is not supported with diffusion models.",
+        )
+    if (
+        getattr(engine, "_is_mllm", False)
+        and getattr(engine, "_engine", None) is None
+        and getattr(engine, "_mllm_scheduler", None) is not None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="MongrelKV page injection is not supported on the MLLM-only scheduler path",
+        )
     sched = None
     inner = getattr(engine, "_engine", None)
     if inner is not None:
@@ -1304,37 +1800,217 @@ def _check_runtime_compatibility(engine: Any) -> None:
         )
 
 
+def _is_mla_latent_attention(attn: Any) -> bool:
+    """Return True for compressed-latent MLA attention modules caching `(c_kv, k_pe)` in KVCache."""
+    if attn is None:
+        return False
+    kv_lora_rank = getattr(attn, "kv_lora_rank", None)
+    qk_rope_head_dim = getattr(attn, "qk_rope_head_dim", None)
+    if (
+        isinstance(kv_lora_rank, bool)
+        or not isinstance(kv_lora_rank, int)
+        or kv_lora_rank <= 0
+    ):
+        return False
+    if (
+        isinstance(qk_rope_head_dim, bool)
+        or not isinstance(qk_rope_head_dim, int)
+        or qk_rope_head_dim < 0
+    ):
+        return False
+    if getattr(attn, "indexer", None) is not None:
+        return False
+    has_latent_proj = (
+        getattr(attn, "embed_q", None) is not None
+        and getattr(attn, "unembed_out", None) is not None
+    )
+    return has_latent_proj or getattr(attn, "is_mla_latent_cache", False) is True
+
+
+def _get_mla_layer_dims(attn: Any) -> tuple[int, int]:
+    """Return `(kv_lora_rank, qk_rope_head_dim)` for a validated MLA attention module."""
+    if not _is_mla_latent_attention(attn):
+        raise MongrelKVCompatibilityError(
+            f"Attention module {type(attn).__name__} is not a supported compressed-latent MLA layer"
+        )
+    return int(attn.kv_lora_rank), int(attn.qk_rope_head_dim)
+
+
+def _parse_manifest_mla_split(
+    manifest: Mapping[str, Any] | None,
+) -> tuple[int, int] | None:
+    """Parse strict `engine_post_rope<delim>mla_<R>_<P>` from manifest position_contract (fail closed)."""
+    if not isinstance(manifest, Mapping):
+        return None
+    pc = manifest.get("position_contract")
+    if pc is None or pc == "":
+        return None
+    if not isinstance(pc, str):
+        raise MongrelKVCompatibilityError(
+            f"Malformed MLA position_contract (expected string): {pc!r}"
+        )
+    stripped = pc.strip()
+    if not stripped:
+        return None
+    lower = stripped.lower()
+    prefix = "engine_post_rope"
+    if lower == prefix:
+        return None
+    if not lower.startswith(prefix):
+        raise MongrelKVCompatibilityError(
+            f"MLA position_contract must declare 'engine_post_rope' post-RoPE basis, got {pc!r}"
+        )
+    rest = stripped[len(prefix) :]
+    if not rest or rest[0] not in (":", "/", ";", " "):
+        raise MongrelKVCompatibilityError(
+            f"Malformed MLA position_contract split declaration: {pc!r}"
+        )
+    suffix = rest[1:].strip()
+    suffix_low = suffix.lower()
+    marker = "mla_"
+    if not suffix_low.startswith(marker):
+        raise MongrelKVCompatibilityError(
+            f"Malformed MLA position_contract split declaration: {pc!r}"
+        )
+    if suffix_low.find(marker, len(marker)) >= 0:
+        raise MongrelKVCompatibilityError(
+            f"Conflicting multiple MLA split declarations in position_contract: {pc!r}"
+        )
+    parts = suffix[len(marker) :].split("_")
+    if (
+        len(parts) != 2
+        or not (1 <= len(parts[0]) <= 6)
+        or not (1 <= len(parts[1]) <= 6)
+        or not parts[0].isascii()
+        or not parts[1].isascii()
+        or not parts[0].isdigit()
+        or not parts[1].isdigit()
+    ):
+        raise MongrelKVCompatibilityError(
+            f"Malformed MLA position_contract split declaration: {pc!r}"
+        )
+    r_val, p_val = int(parts[0]), int(parts[1])
+    if r_val <= 0:
+        raise MongrelKVCompatibilityError(
+            f"Invalid MLA kv_lora_rank in position_contract: {pc!r}"
+        )
+    return r_val, p_val
+
+
+def _validate_mla_layer_split(
+    lid: int,
+    *,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    layer_head_dim: int,
+    layer_quant: Any,
+    manifest: Mapping[str, Any] | None = None,
+) -> None:
+    """Enforce fail-closed MLA `(kv_lora_rank, qk_rope_head_dim)` split compatibility."""
+    exp_mla_hd = kv_lora_rank + qk_rope_head_dim
+    if int(layer_head_dim) != exp_mla_hd:
+        raise MongrelKVCompatibilityError(
+            f"MKKV generic_mla layer {lid} head_dim={layer_head_dim} != "
+            f"model kv_lora_rank+qk_rope_head_dim ({kv_lora_rank}+{qk_rope_head_dim}={exp_mla_hd})"
+        )
+    declared_split = _parse_manifest_mla_split(manifest)
+    if layer_quant == KvQuantKind.MLA_INT4_G32_FWHT_B512:
+        if (
+            kv_lora_rank != MLA_B512_ROT_DIM
+            or qk_rope_head_dim != (MLA_B512_HEAD_DIM - MLA_B512_ROT_DIM)
+        ):
+            raise MongrelKVCompatibilityError(
+                f"MKKV generic_mla layer {lid} quant mla_int4_g32_fwht_b512 requires exact "
+                f"(kv_lora_rank=512, qk_rope_head_dim=64), got ({kv_lora_rank}, {qk_rope_head_dim})"
+            )
+        if declared_split is not None and declared_split != (
+            kv_lora_rank,
+            qk_rope_head_dim,
+        ):
+            raise MongrelKVCompatibilityError(
+                f"MKKV generic_mla layer {lid} manifest split {declared_split} != "
+                f"model (kv_lora_rank={kv_lora_rank}, qk_rope_head_dim={qk_rope_head_dim})"
+            )
+        return
+    if declared_split is None:
+        raise MongrelKVCompatibilityError(
+            f"MKKV generic_mla layer {lid} requires explicit manifest "
+            f"position_contract='engine_post_rope:mla_{kv_lora_rank}_{qk_rope_head_dim}' "
+            "to prevent cross-split (c_kv/k_pe) corruption"
+        )
+    if declared_split != (kv_lora_rank, qk_rope_head_dim):
+        raise MongrelKVCompatibilityError(
+            f"MKKV generic_mla layer {lid} manifest split {declared_split} != "
+            f"model (kv_lora_rank={kv_lora_rank}, qk_rope_head_dim={qk_rope_head_dim})"
+        )
+
+
 def _rebase_mkkv_page_for_delta(
     model: Any,
     page: Any,
     *,
     delta_pos: int,
 ) -> Any:
-    """Return a copy of an MKKV page with Keys rotated by ``delta_pos`` in FP64."""
+    """Return a copy of an MKKV page with Keys (or MLA k_pe) rotated by ``delta_pos`` in FP64."""
     if delta_pos == 0:
         return page
+    is_mla = bool(getattr(page, "is_mla", False))
+    model_layers = _resolve_model_layers(model) if is_mla else None
     new_layers = []
     for layer in page.layers:
-        r_dim, r_base, r_type, r_factor = _resolve_rapid_layer_rope_params(
-            model, layer.layer_id, layer.head_dim, allow_mlx_inspect=True
-        )
         if layer.k is not None:
             k_src = layer.k
             v_src = layer.v
         elif hasattr(layer, "dequantize"):
-            k_src, v_src = layer.dequantize(page.n_tokens, page.n_kv_heads)
+            if _callable_accepts_kwarg(layer.dequantize, "scope"):
+                k_src, v_src = layer.dequantize(
+                    page.n_tokens, page.n_kv_heads, scope=page.scope
+                )
+            else:
+                k_src, v_src = layer.dequantize(page.n_tokens, page.n_kv_heads)
         else:
             raise MongrelKVCompatibilityError(
                 f"MKKV layer {layer.layer_id} missing K/V data for RoPE rebasing"
             )
-        k_rot = rebase_partial_rope_keys(
-            k_src,
-            delta_pos=delta_pos,
-            rope_dim=r_dim,
-            rope_base=r_base,
-            rope_type=r_type,
-            factor=r_factor,
-        )
+        if is_mla:
+            if model_layers is None or layer.layer_id >= len(model_layers):
+                raise MongrelKVCompatibilityError(
+                    f"Cannot resolve MLA dims for layer {layer.layer_id}"
+                )
+            kv_lora_rank, qk_rope_head_dim = _get_mla_layer_dims(
+                getattr(model_layers[layer.layer_id], "self_attn", None)
+            )
+            c_kv = np.ascontiguousarray(k_src[..., :kv_lora_rank], dtype=np.float32)
+            if qk_rope_head_dim > 0:
+                r_dim, r_base, r_type, r_factor = _resolve_rapid_layer_rope_params(
+                    model, layer.layer_id, qk_rope_head_dim, allow_mlx_inspect=True
+                )
+                k_pe_rot = rebase_partial_rope_keys(
+                    np.ascontiguousarray(k_src[..., kv_lora_rank:], dtype=np.float32),
+                    delta_pos=delta_pos,
+                    rope_dim=r_dim,
+                    rope_base=r_base,
+                    rope_type=r_type,
+                    factor=r_factor,
+                )
+                k_rot = np.ascontiguousarray(
+                    np.concatenate([c_kv, k_pe_rot], axis=-1), dtype=np.float32
+                )
+            else:
+                k_rot = c_kv
+            v_src = None
+        else:
+            r_dim, r_base, r_type, r_factor = _resolve_rapid_layer_rope_params(
+                model, layer.layer_id, layer.head_dim, allow_mlx_inspect=True
+            )
+            k_rot = rebase_partial_rope_keys(
+                k_src,
+                delta_pos=delta_pos,
+                rope_dim=r_dim,
+                rope_base=r_base,
+                rope_type=r_type,
+                factor=r_factor,
+            )
         if hasattr(layer, "_k"):
             new_layers.append(
                 replace(
@@ -1367,34 +2043,33 @@ def _classify_model_layer_for_mkkv(ml: Any) -> str:
     bt = getattr(ml, "block_type", None)
     if isinstance(bt, str):
         bt = bt.lower()
-    if bt == "m":
+    if bt == "m" or getattr(ml, "mamba", None) is not None:
         return "recurrent"
-    if bt in ("*", "a"):
-        return "full_attention"
     if bt in ("e", "-"):
         return "other"
-    attn = getattr(ml, "self_attn", None)
-    if attn is None:
-        if (
-            getattr(ml, "linear_attn", None) is not None
-            or getattr(ml, "mamba", None) is not None
-        ):
-            return "recurrent"
-        mixer = getattr(ml, "mixer", None)
-        if (
-            mixer is not None
-            and not hasattr(mixer, "n_kv_heads")
-            and not hasattr(mixer, "num_key_value_heads")
-        ):
-            return "recurrent"
-        if mixer is None:
-            return "other"
-        attn = mixer
     ltype = getattr(ml, "layer_type", None)
+    if ltype == "linear_attention" or getattr(ml, "linear_attn", None) is not None:
+        return "recurrent"
+    attn = getattr(ml, "self_attn", None) or getattr(ml, "mixer", None)
+    if attn is not None and getattr(attn, "kv_lora_rank", None) is not None:
+        return "mla_attention" if _is_mla_latent_attention(attn) else "other"
+    if attn is not None and getattr(attn, "compressor", None) is not None:
+        return "other"
+    if bt in ("*", "a"):
+        return "full_attention"
     if ltype == "sliding_attention":
         return "sliding_attention"
     if ltype == "full_attention":
         return "full_attention"
+    if attn is None:
+        return "other"
+    if not hasattr(attn, "n_kv_heads") and not hasattr(attn, "num_key_value_heads"):
+        if any(
+            hasattr(attn, attr)
+            for attr in ("conv1d", "ssm_state_size", "A_log", "dt_bias")
+        ):
+            return "recurrent"
+        return "other"
     if getattr(attn, "is_sliding", False):
         return "sliding_attention"
     return "full_attention"
@@ -1403,22 +2078,38 @@ def _classify_model_layer_for_mkkv(ml: Any) -> str:
 def _is_looped_model(model: Any) -> bool:
     """Return True if the model or its config declares looped/recurrent-depth execution."""
     candidates = [model]
-    args = getattr(model, "args", None)
-    if args is not None:
-        candidates.append(args)
-        for sub in ("text", "text_config"):
-            nested = getattr(args, sub, None)
-            if nested is not None:
-                candidates.append(nested)
+    lm = (
+        getattr(model, "_language_model", None)
+        or getattr(model, "language_model", None)
+        or getattr(model, "_model", None)
+    )
+    if lm is not None:
+        candidates.append(lm)
+    for root in (model, lm):
+        if root is None:
+            continue
+        for attr in ("args", "config"):
+            cfg = getattr(root, attr, None)
+            if cfg is not None:
+                candidates.append(cfg)
+                for sub in ("text", "text_config"):
+                    nested = (
+                        cfg.get(sub)
+                        if isinstance(cfg, Mapping)
+                        else getattr(cfg, sub, None)
+                    )
+                    if nested is not None:
+                        candidates.append(nested)
     for obj in candidates:
         for attr in ("is_looped", "looped"):
-            if getattr(obj, attr, False) is True:
+            val = obj.get(attr, False) if isinstance(obj, Mapping) else getattr(obj, attr, False)
+            if val is True:
                 return True
         for attr in ("loop_count", "num_loops", "recurrent_depth", "num_recurrent_steps"):
-            val = getattr(obj, attr, None)
+            val = obj.get(attr, None) if isinstance(obj, Mapping) else getattr(obj, attr, None)
             if isinstance(val, int) and not isinstance(val, bool) and val > 1:
                 return True
-        loop_obj = getattr(obj, "loop", None)
+        loop_obj = obj.get("loop", None) if isinstance(obj, Mapping) else getattr(obj, "loop", None)
         if loop_obj is not None and getattr(loop_obj, "active", False) is True:
             return True
     return False
@@ -1426,25 +2117,61 @@ def _is_looped_model(model: Any) -> bool:
 
 def _concrete_layer_count(model: Any, model_layers: Sequence[Any]) -> int:
     total = len(model_layers)
-    inner = getattr(model, "model", None)
-    first_shared = getattr(inner, "first_kv_shared_layer_idx", None)
-    if isinstance(first_shared, int) and 0 < first_shared < total:
-        return first_shared
-    args = getattr(model, "args", None) or getattr(model, "config", None)
-    if args is None and inner is not None:
-        args = getattr(inner, "args", None) or getattr(inner, "config", None)
-    text_args = getattr(args, "text", None) or getattr(args, "text_config", None) or args
-    shared = getattr(text_args, "num_kv_shared_layers", 0) if text_args is not None else 0
-    if isinstance(shared, int) and 0 < shared < total:
+    lm = (
+        getattr(model, "_language_model", None)
+        or getattr(model, "language_model", None)
+        or getattr(model, "_model", None)
+    )
+    for holder in (
+        model,
+        getattr(model, "model", None),
+        lm,
+        getattr(lm, "model", None) if lm is not None else None,
+    ):
+        if holder is None:
+            continue
+        first_shared = getattr(holder, "first_kv_shared_layer_idx", None)
+        if isinstance(first_shared, int) and not isinstance(first_shared, bool) and 0 < first_shared < total:
+            return first_shared
+    args = (
+        getattr(lm, "args", None)
+        or getattr(lm, "config", None)
+        or getattr(model, "args", None)
+        or getattr(model, "config", None)
+    )
+    if args is None:
+        inner = getattr(model, "model", None)
+        if inner is not None:
+            args = getattr(inner, "args", None) or getattr(inner, "config", None)
+    text_args = (
+        (args.get("text") or args.get("text_config") or args)
+        if isinstance(args, Mapping)
+        else (getattr(args, "text", None) or getattr(args, "text_config", None) or args)
+    )
+    shared = (
+        text_args.get("num_kv_shared_layers", 0)
+        if isinstance(text_args, Mapping)
+        else (getattr(text_args, "num_kv_shared_layers", 0) if text_args is not None else 0)
+    )
+    if isinstance(shared, int) and not isinstance(shared, bool) and 0 < shared < total:
         return total - shared
     return total
 
 
 def describe_rapid_mongrelkv_capabilities(model: Any) -> MongrelKVCapabilities:
     """Dynamically inspect a loaded MLX model's MongrelKV + Hybrid capabilities (zero MLX ops)."""
+    lm = (
+        getattr(model, "_language_model", None)
+        or getattr(model, "language_model", None)
+        or getattr(model, "_model", None)
+    )
     model_type = str(
         getattr(model, "model_type", "")
         or getattr(getattr(model, "args", None), "model_type", "")
+        or getattr(getattr(model, "config", None), "model_type", "")
+        or getattr(lm, "model_type", "")
+        or getattr(getattr(lm, "args", None), "model_type", "")
+        or getattr(getattr(lm, "config", None), "model_type", "")
         or ""
     )
     layers = _resolve_model_layers(model) if model is not None else None
@@ -1467,6 +2194,7 @@ def describe_rapid_mongrelkv_capabilities(model: Any) -> MongrelKVCapabilities:
     swa_ids: list[int] = []
     gdn_ids: list[int] = []
     mamba_ids: list[int] = []
+    mla_ids: list[int] = []
     ple_idx: int | None = None
     for i in range(concrete):
         ml = layers[i]
@@ -1483,6 +2211,8 @@ def describe_rapid_mongrelkv_capabilities(model: Any) -> MongrelKVCapabilities:
                 global_ids.append(i)
             elif kind == "sliding_attention":
                 swa_ids.append(i)
+            elif kind == "mla_attention":
+                mla_ids.append(i)
             elif kind == "recurrent":
                 mamba_ids.append(i)
         if getattr(ml, "ple", None) is not None and ple_idx is None:
@@ -1490,9 +2220,22 @@ def describe_rapid_mongrelkv_capabilities(model: Any) -> MongrelKVCapabilities:
 
     g_tuple = tuple(global_ids)
     s_tuple = tuple(swa_ids)
+    mla_tuple = tuple(mla_ids)
     all_attn = tuple(sorted(global_ids + swa_ids))
     matched_scopes: list[str] = []
-    if not looped and not gdn_ids and not mamba_ids and global_ids:
+    if (
+        not looped
+        and mla_ids
+        and len(mla_ids) == concrete
+        and not global_ids
+        and not swa_ids
+        and not gdn_ids
+        and not mamba_ids
+    ):
+        g_tuple = mla_tuple
+        if 1 <= len(mla_ids) <= MAX_GENERIC_GLOBAL_LAYERS:
+            matched_scopes.append(GENERIC_MLA_SCOPE)
+    elif not looped and not gdn_ids and not mamba_ids and not mla_ids and global_ids:
         for scope_name, scope_layers in SCOPE_LAYERS.items():
             if tuple(scope_layers) == g_tuple:
                 matched_scopes.append(scope_name)
@@ -1505,13 +2248,22 @@ def describe_rapid_mongrelkv_capabilities(model: Any) -> MongrelKVCapabilities:
 
     if looped:
         arch = "looped_unsupported"
-    elif gdn_ids and not mamba_ids and not swa_ids:
+    elif (
+        mla_ids
+        and len(mla_ids) == concrete
+        and not global_ids
+        and not swa_ids
+        and not gdn_ids
+        and not mamba_ids
+    ):
+        arch = "deepseek_mla"
+    elif gdn_ids and not mamba_ids and not swa_ids and not mla_ids:
         arch = "qwen4_hybrid"
-    elif mamba_ids and not gdn_ids and not swa_ids:
+    elif mamba_ids and not gdn_ids and not swa_ids and not mla_ids:
         arch = "nemotron_h_cascade"
-    elif swa_ids and global_ids and not gdn_ids and not mamba_ids:
+    elif swa_ids and global_ids and not gdn_ids and not mamba_ids and not mla_ids:
         arch = "gemma4"
-    elif global_ids and not swa_ids and not gdn_ids and not mamba_ids:
+    elif global_ids and not swa_ids and not gdn_ids and not mamba_ids and not mla_ids:
         arch = "standard_transformer"
     else:
         arch = "unsupported"
@@ -1535,6 +2287,7 @@ def describe_rapid_mongrelkv_capabilities(model: Any) -> MongrelKVCapabilities:
         swa_layers=s_tuple,
         gdn_layers=tuple(gdn_ids),
         mamba2_layers=tuple(mamba_ids),
+        mla_layers=mla_tuple,
         ple_layer_index=ple_idx,
         supported_mkkv_scopes=tuple(matched_scopes),
     )
@@ -1582,16 +2335,49 @@ def validate_rapid_mongrelkv_compatibility(
     target_dtype = _infer_model_dtype_name_pure(model)
 
     if isinstance(page, MongrelKVPage):
+        if model_layers is not None:
+            concrete_n = _concrete_layer_count(model, model_layers)
+            recurrent_lids = [
+                i
+                for i in range(concrete_n)
+                if _classify_model_layer_for_mkkv(model_layers[i]) == "recurrent"
+            ]
+            if recurrent_lids:
+                raise MongrelKVCompatibilityError(
+                    f"Stateless MKKV pages cannot hydrate hybrid recurrent model with "
+                    f"GDN/Mamba2 layers {recurrent_lids[:4]}; use MHSP or CHSP hybrid state pages"
+                )
+        is_mla = bool(getattr(page, "is_mla", False))
+        if callable(expected_mkkv_layer_kv_lengths):
+            for lv in page.layers:
+                expected_mkkv_layer_kv_lengths(
+                    page.scope, lv.quant, page.n_tokens, page.n_kv_heads, lv.head_dim
+                )
         if pos_offset > 0 and page.has_local_layers:
             raise MongrelKVCompatibilityError(
                 "Non-zero pos_offset is unsupported for MKKV scopes containing local SWA layers"
             )
+        if is_mla:
+            if model_layers is None:
+                raise MongrelKVCompatibilityError(
+                    "Hydrating MKKV generic_mla (scope_id=9) pages requires a target compressed-latent MLA model"
+                )
+            if page.n_kv_heads != 1:
+                raise MongrelKVCompatibilityError(
+                    f"MKKV generic_mla requires n_kv_heads=1, got {page.n_kv_heads}"
+                )
         n_layers = (
             _concrete_layer_count(model, model_layers)
             if model_layers is not None
             else getattr(getattr(model, "args", None), "num_hidden_layers", None)
         )
         delta_pos = pos_offset - captured_origin
+        manifest_obj = (
+            loaded.manifest
+            if isinstance(loaded, LoadedMongrelKVPage)
+            and isinstance(loaded.manifest, Mapping)
+            else None
+        )
         populated_set: set[int] = set()
         for lv in page.layers:
             lid = lv.layer_id
@@ -1601,21 +2387,50 @@ def validate_rapid_mongrelkv_compatibility(
                 )
             if lid in populated_set:
                 raise MongrelKVCompatibilityError(f"Duplicate MKKV layer_id {lid}")
+            if not is_mla and lv.quant in (
+                KvQuantKind.MLA_INT4_G32_FWHT,
+                KvQuantKind.MLA_INT4_G32_FWHT_B512,
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"MKKV layer {lid} uses MLA quant {lv.quant.label!r} on non-MLA scope {page.scope!r}"
+                )
             if target_dtype == "float16" and getattr(page, "has_decoded_tensors", True):
                 if lv.k is not None:
                     _check_finite_numpy(lv.k, target_dtype=target_dtype)
-                if lv.v is not None:
+                if not is_mla and lv.v is not None:
                     _check_finite_numpy(lv.v, target_dtype=target_dtype)
             if model_layers is not None:
                 ml = model_layers[lid]
                 kind = _classify_model_layer_for_mkkv(ml)
+                if is_mla:
+                    if kind != "mla_attention":
+                        raise MongrelKVCompatibilityError(
+                            f"MKKV generic_mla layer {lid} cannot hydrate into non-MLA layer kind {kind!r}"
+                        )
+                    kv_lora_rank, qk_rope_head_dim = _get_mla_layer_dims(
+                        getattr(ml, "self_attn", None)
+                    )
+                    _validate_mla_layer_split(
+                        lid,
+                        kv_lora_rank=kv_lora_rank,
+                        qk_rope_head_dim=qk_rope_head_dim,
+                        layer_head_dim=int(lv.head_dim),
+                        layer_quant=lv.quant,
+                        manifest=manifest_obj,
+                    )
+                    if delta_pos != 0 and qk_rope_head_dim > 0:
+                        _resolve_rapid_layer_rope_params(
+                            model, lid, qk_rope_head_dim, allow_mlx_inspect=False
+                        )
+                    populated_set.add(lid)
+                    continue
                 if kind == "recurrent":
                     raise MongrelKVCompatibilityError(
                         f"MKKV layer {lid} cannot hydrate into recurrent layer"
                     )
-                if kind == "other":
+                if kind in ("other", "mla_attention"):
                     raise MongrelKVCompatibilityError(
-                        f"MKKV layer {lid} targets non-attention layer"
+                        f"MKKV layer {lid} cannot hydrate into {kind} layer"
                     )
                 model_is_global = kind == "full_attention"
                 if model_is_global != lv.is_global:
@@ -1646,8 +2461,26 @@ def validate_rapid_mongrelkv_compatibility(
             populated_set.add(lid)
 
         if model_layers is not None:
-            final_offsets_by_type: dict[str, set[int]] = {}
             concrete_n = _concrete_layer_count(model, model_layers)
+            if is_mla:
+                non_mla = [
+                    lid
+                    for lid in range(concrete_n)
+                    if _classify_model_layer_for_mkkv(model_layers[lid]) != "mla_attention"
+                ]
+                if non_mla:
+                    raise MongrelKVCompatibilityError(
+                        f"MKKV generic_mla (scope_id=9) requires a pure compressed-latent MLA model; "
+                        f"unsupported non-MLA concrete layer(s) {non_mla[:4]} present"
+                    )
+                model_mlas = set(range(concrete_n))
+                if populated_set != model_mlas:
+                    raise MongrelKVCompatibilityError(
+                        f"MKKV generic_mla layer set {sorted(populated_set)} does not cover "
+                        f"all model MLA layers {sorted(model_mlas)}"
+                    )
+                return
+            final_offsets_by_type: dict[str, set[int]] = {}
             for lid in range(concrete_n):
                 ml = model_layers[lid]
                 kind = _classify_model_layer_for_mkkv(ml)
@@ -2015,7 +2848,23 @@ def validate_rapid_mongrelkv_compatibility(
 
 
 def resolve_engine_mlx_model(engine: Any) -> Any:
-    """Resolve the underlying MLX model from a Rapid-MLX engine instance."""
+    """Resolve the underlying MLX model (LLM, VLM adapter, or SharedTextModel) from a Rapid-MLX engine."""
+    if getattr(engine, "_is_mllm", False):
+        inner = getattr(engine, "_engine", None)
+        if inner is not None:
+            sched = getattr(inner, "scheduler", None)
+            if sched is None and getattr(inner, "engine", None) is not None:
+                sched = getattr(inner.engine, "scheduler", None)
+            if sched is not None and getattr(sched, "model", None) is not None:
+                return sched.model
+    for attr in ("_adapter", "adapter"):
+        adapter = getattr(engine, attr, None)
+        if adapter is not None and not isinstance(adapter, (str, bytes, Path)):
+            if any(
+                getattr(adapter, field, None) is not None
+                for field in ("layers", "model", "language_model", "_language_model", "_model")
+            ):
+                return adapter
     for attr in ("model", "_model"):
         model = getattr(engine, attr, None)
         if model is not None:
@@ -2034,9 +2883,33 @@ def _parse_mkkv_scope8_compat(
     blob: bytes,
     *,
     strict_bolt_geometry: bool = False,
+    max_blob_bytes: int | None = None,
+    max_decoded_bytes: int | None = None,
 ) -> Any:
     """Parse canonical MKKV v1/v2 scope_id = 8 ('generic_global') pages via canonical mongrelkv."""
-    return parse_mongrelkv_page(blob, strict_bolt_geometry=strict_bolt_geometry)
+    eff_max_blob = resolve_max_blob_bytes(max_blob_bytes)
+    eff_max_decoded = resolve_max_decoded_bytes(max_decoded_bytes)
+    if len(blob) > eff_max_blob:
+        raise MongrelKVValidationError(
+            _format_ceiling_error(
+                f"MKKV blob length {len(blob)} exceeds {eff_max_blob} bytes",
+                _blob_limit_override_hint(len(blob)),
+            )
+        )
+    extra: dict[str, Any] = {}
+    if _callable_accepts_kwarg(parse_mongrelkv_page, "max_blob_bytes"):
+        extra["max_blob_bytes"] = eff_max_blob
+    has_dec = _callable_accepts_kwarg(parse_mongrelkv_page, "max_decoded_bytes")
+    if has_dec:
+        extra["max_decoded_bytes"] = eff_max_decoded
+    elif max_decoded_bytes is not None or eff_max_decoded != int(MAX_DECODED_BYTES):
+        raise MongrelKVCompatibilityError(
+            "max_decoded_bytes enforcement is unsupported by the installed parse_mongrelkv_page; "
+            "upgrade mongrelkv"
+        )
+    return parse_mongrelkv_page(
+        blob, strict_bolt_geometry=strict_bolt_geometry, **extra
+    )
 
 
 def _encode_mkkv_scope8_compat(
@@ -2048,18 +2921,46 @@ def _encode_mkkv_scope8_compat(
     quant: Any = None,
     layer_quants: Mapping[int, Any] | None = None,
     strict_bolt_geometry: bool = False,
+    max_blob_bytes: int | None = None,
+    max_decoded_bytes: int | None = None,
 ) -> bytes:
     """Encode canonical MKKV v1/v2 scope_id = 8 ('generic_global') wire bytes via canonical mongrelkv."""
+    eff_max_blob = resolve_max_blob_bytes(max_blob_bytes)
+    eff_max_decoded = resolve_max_decoded_bytes(max_decoded_bytes)
     if version == 1:
         qk = quant if isinstance(quant, KvQuantKind) else KvQuantKind.from_str(str(quant))
-        return encode_mkkv_v1(
+        _precheck_encode_mkkv_caps(
+            version=1,
+            scope=GENERIC_GLOBAL_SCOPE,
+            n_tokens=n_tokens,
+            n_kv_heads=n_kv_heads,
+            layers_kv=layers_kv,
+            layer_quants={int(lid): qk for lid in layers_kv.keys()},
+            eff_max_blob=eff_max_blob,
+            eff_max_decoded=eff_max_decoded,
+        )
+        extra: dict[str, Any] = {}
+        if _callable_accepts_kwarg(encode_mkkv_v1, "max_blob_bytes"):
+            extra["max_blob_bytes"] = eff_max_blob
+        if _callable_accepts_kwarg(encode_mkkv_v1, "max_decoded_bytes"):
+            extra["max_decoded_bytes"] = eff_max_decoded
+        out = encode_mkkv_v1(
             scope=GENERIC_GLOBAL_SCOPE,
             quant=qk,
             n_tokens=n_tokens,
             layers_kv=layers_kv,
             n_kv_heads=n_kv_heads,
             strict_bolt_geometry=strict_bolt_geometry,
+            **extra,
         )
+        if len(out) > eff_max_blob:
+            raise MongrelKVValidationError(
+                _format_ceiling_error(
+                    f"MKKV wire blob size {len(out)} exceeds {eff_max_blob} bytes",
+                    _blob_limit_override_hint(len(out)),
+                )
+            )
+        return out
     if version == 2:
         assert layer_quants is not None
         lqs = {
@@ -2068,14 +2969,38 @@ def _encode_mkkv_scope8_compat(
             )
             for lid, q in layer_quants.items()
         }
-        return encode_mkkv_v2(
+        _precheck_encode_mkkv_caps(
+            version=2,
+            scope=GENERIC_GLOBAL_SCOPE,
+            n_tokens=n_tokens,
+            n_kv_heads=n_kv_heads,
+            layers_kv=layers_kv,
+            layer_quants=lqs,
+            eff_max_blob=eff_max_blob,
+            eff_max_decoded=eff_max_decoded,
+        )
+        extra = {}
+        if _callable_accepts_kwarg(encode_mkkv_v2, "max_blob_bytes"):
+            extra["max_blob_bytes"] = eff_max_blob
+        if _callable_accepts_kwarg(encode_mkkv_v2, "max_decoded_bytes"):
+            extra["max_decoded_bytes"] = eff_max_decoded
+        out = encode_mkkv_v2(
             scope=GENERIC_GLOBAL_SCOPE,
             n_tokens=n_tokens,
             layers_kv=layers_kv,
             layer_quants=lqs,
             n_kv_heads=n_kv_heads,
             strict_bolt_geometry=strict_bolt_geometry,
+            **extra,
         )
+        if len(out) > eff_max_blob:
+            raise MongrelKVValidationError(
+                _format_ceiling_error(
+                    f"MKKV wire blob size {len(out)} exceeds {eff_max_blob} bytes",
+                    _blob_limit_override_hint(len(out)),
+                )
+            )
+        return out
     raise MongrelKVValidationError(f"Unsupported MKKV version {version}")
 
 
@@ -2084,15 +3009,45 @@ def _load_mongrelkv_page_compat(
     *,
     allowed_dir: str | Path,
     strict_bolt_geometry: bool = False,
+    max_blob_bytes: int | None = None,
+    max_decoded_bytes: int | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Load and verify a MongrelKV page in a single read (canonical mongrelkv supports scope_id=8)."""
-    return load_mongrelkv_page(
+    """Load and verify a MongrelKV page in a single read (canonical mongrelkv supports scope_id=8/9)."""
+    eff_max_blob = resolve_max_blob_bytes(max_blob_bytes)
+    eff_max_decoded = resolve_max_decoded_bytes(max_decoded_bytes)
+    extra = dict(kwargs)
+    has_blob = _callable_accepts_kwarg(load_mongrelkv_page, "max_blob_bytes")
+    has_dec = _callable_accepts_kwarg(load_mongrelkv_page, "max_decoded_bytes")
+    if has_blob:
+        extra["max_blob_bytes"] = eff_max_blob
+    elif max_blob_bytes is not None or eff_max_blob != int(MAX_MONGREL_KV_BLOB_BYTES):
+        raise MongrelKVCompatibilityError(
+            "max_blob_bytes enforcement is unsupported by the installed load_mongrelkv_page; "
+            "upgrade mongrelkv"
+        )
+    if has_dec:
+        extra["max_decoded_bytes"] = eff_max_decoded
+    elif max_decoded_bytes is not None or eff_max_decoded != int(MAX_DECODED_BYTES):
+        raise MongrelKVCompatibilityError(
+            "max_decoded_bytes enforcement is unsupported by the installed load_mongrelkv_page; "
+            "upgrade mongrelkv"
+        )
+    loaded = load_mongrelkv_page(
         path,
         allowed_dir=allowed_dir,
         strict_bolt_geometry=strict_bolt_geometry,
-        **kwargs,
+        **extra,
     )
+    dec_bytes = _page_decoded_fp32_bytes(loaded.page)
+    if dec_bytes > eff_max_decoded:
+        raise MongrelKVValidationError(
+            _format_ceiling_error(
+                f"MongrelKV decoded FP32 size {dec_bytes} exceeds {eff_max_decoded} bytes",
+                _decoded_limit_override_hint(dec_bytes),
+            )
+        )
+    return loaded
 
 
 def prepare_mongrelkv_injection(
@@ -2110,6 +3065,9 @@ def prepare_mongrelkv_injection(
     hmac_key: bytes | str | None = None,
     current_unix_ts: int | None = None,
     page_cache: Any = None,
+    strict_disk_reverify: bool | None = None,
+    max_blob_bytes: int | None = None,
+    max_decoded_bytes: int | None = None,
 ) -> PreparedMongrelKVInjection:
     """Load, cryptographically verify, and model-validate a MongrelKV request (fail-closed, zero CPU dequant)."""
     if not HAS_MONGRELKV:
@@ -2142,25 +3100,94 @@ def prepare_mongrelkv_injection(
     raw_blob: bytes | None = None
     raw_blob_loader: Callable[[], bytes] | None = None
     policy_digest = ""
+    eff_max_blob: int | None = None
+    eff_max_decoded: int | None = None
     try:
+        eff_max_blob = resolve_max_blob_bytes(max_blob_bytes)
+        eff_max_decoded = resolve_max_decoded_bytes(max_decoded_bytes)
+        eff_strict = (
+            strict_disk_reverify
+            if strict_disk_reverify is not None
+            else _parse_bool_env(
+                ("MONGRELKV_STRICT_DISK_REVERIFY", "MLX_MONGRELKV_STRICT_DISK_REVERIFY"),
+                False,
+            )
+        )
         if eff_cache is not None:
+            lvs_kwargs: dict[str, Any] = {
+                "tenant_id": options.tenant_id or "",
+                "allowed_dir": allowed_dir,
+                "expected_crc32": options.expected_crc32,
+                "expected_sha256": options.expected_sha256,
+                "expected_system_prompt_sha256": options.expected_system_prompt_sha256,
+                "expected_base_fingerprint": options.expected_base_fingerprint,
+                "expected_tokenizer_fingerprint": options.expected_tokenizer_fingerprint,
+                "expected_adapter_fingerprint": options.expected_adapter_fingerprint,
+                "hmac_key": hmac_key,
+                "strict_bolt_geometry": options.strict_bolt_geometry,
+                "current_unix_ts": current_unix_ts,
+            }
+            has_enforce_ts = _callable_accepts_kwarg(
+                eff_cache.load_verified_summary, "enforce_manifest_validity_ts"
+            )
+            if has_enforce_ts:
+                lvs_kwargs["enforce_manifest_validity_ts"] = (
+                    int(time.time()) if current_unix_ts is None else None
+                )
+            has_strict_kw = _callable_accepts_kwarg(
+                eff_cache.load_verified_summary, "strict_disk_reverify"
+            )
+            if has_strict_kw:
+                lvs_kwargs["strict_disk_reverify"] = strict_disk_reverify
+            elif eff_strict is True:
+                raise MongrelKVCompatibilityError(
+                    "strict_disk_reverify=True is unsupported by the active MongrelKVPageCache; "
+                    "upgrade mongrelkv-mlx"
+                )
+            if _callable_accepts_kwarg(eff_cache.load_verified_summary, "hydrate_target"):
+                dtype_name = _infer_model_dtype_name_pure(model)
+                target_dtype_str = (
+                    f"mlx.core.{dtype_name}" if HAS_MLX and mx is not None else dtype_name
+                )
+                lvs_kwargs["hydrate_target"] = (
+                    model_key if model_key is not None else id(model),
+                    target_dtype_str,
+                    options.pos_offset,
+                    0,
+                    None,
+                    None,
+                    None,
+                )
+            has_lvs_blob = _callable_accepts_kwarg(
+                eff_cache.load_verified_summary, "max_blob_bytes"
+            )
+            if has_lvs_blob:
+                lvs_kwargs["max_blob_bytes"] = eff_max_blob
+            elif max_blob_bytes is not None or eff_max_blob != int(
+                MAX_MONGREL_KV_BLOB_BYTES
+            ):
+                raise MongrelKVCompatibilityError(
+                    "max_blob_bytes enforcement is unsupported by the active MongrelKVPageCache; "
+                    "upgrade mongrelkv-mlx"
+                )
+            has_lvs_decoded = _callable_accepts_kwarg(
+                eff_cache.load_verified_summary, "max_decoded_bytes"
+            )
+            if has_lvs_decoded:
+                lvs_kwargs["max_decoded_bytes"] = eff_max_decoded
+            elif max_decoded_bytes is not None or eff_max_decoded != int(
+                MAX_DECODED_BYTES
+            ):
+                raise MongrelKVCompatibilityError(
+                    "max_decoded_bytes enforcement is unsupported by the active MongrelKVPageCache; "
+                    "upgrade mongrelkv-mlx"
+                )
             summary, raw_blob, policy_digest = eff_cache.load_verified_summary(
                 options.page,
-                tenant_id=options.tenant_id or "",
-                allowed_dir=allowed_dir,
-                expected_crc32=options.expected_crc32,
-                expected_sha256=options.expected_sha256,
-                expected_system_prompt_sha256=options.expected_system_prompt_sha256,
-                expected_base_fingerprint=options.expected_base_fingerprint,
-                expected_tokenizer_fingerprint=options.expected_tokenizer_fingerprint,
-                expected_adapter_fingerprint=options.expected_adapter_fingerprint,
-                hmac_key=hmac_key,
-                strict_bolt_geometry=options.strict_bolt_geometry,
-                current_unix_ts=current_unix_ts,
+                **lvs_kwargs,
             )
-            # Enforce [valid_from_ts, valid_to_ts] whenever a sidecar manifest is present
-            # (including on digest/immutable cache hits) even when caller omits current_unix_ts (I3).
-            if current_unix_ts is None and summary.manifest is not None:
+            # Enforce [valid_from_ts, valid_to_ts] on older cache versions lacking enforce_manifest_validity_ts.
+            if not has_enforce_ts and current_unix_ts is None and summary.manifest is not None:
                 eff_cache._recheck_summary_constraints(
                     summary,
                     expected_crc32=options.expected_crc32,
@@ -2171,13 +3198,35 @@ def prepare_mongrelkv_injection(
                     expected_adapter_fingerprint=options.expected_adapter_fingerprint,
                     current_unix_ts=int(time.time()),
                 )
-            loaded = summary.to_loaded_page()
-            if raw_blob is None:
-                raw_blob_loader = (
-                    lambda _p=options.page, _s=summary, _d=allowed_dir, _c=eff_cache: _c.load_pinned_blob(
-                        _p, _s, allowed_dir=_d
+            if int(summary.nbytes) > eff_max_blob:
+                raise MongrelKVValidationError(
+                    _format_ceiling_error(
+                        f"MongrelKV blob length {summary.nbytes} exceeds {eff_max_blob} bytes",
+                        _blob_limit_override_hint(int(summary.nbytes)),
                     )
                 )
+            dec_bytes = _page_decoded_fp32_bytes(summary.page_metadata)
+            if dec_bytes > eff_max_decoded:
+                raise MongrelKVValidationError(
+                    _format_ceiling_error(
+                        f"MongrelKV decoded FP32 size {dec_bytes} exceeds {eff_max_decoded} bytes",
+                        _decoded_limit_override_hint(dec_bytes),
+                    )
+                )
+            loaded = summary.to_loaded_page()
+            if raw_blob is None:
+                if _callable_accepts_kwarg(eff_cache.load_pinned_blob, "max_blob_bytes"):
+                    raw_blob_loader = (
+                        lambda _p=options.page, _s=summary, _d=allowed_dir, _c=eff_cache, _mb=eff_max_blob: _c.load_pinned_blob(
+                            _p, _s, allowed_dir=_d, max_blob_bytes=_mb
+                        )
+                    )
+                else:
+                    raw_blob_loader = (
+                        lambda _p=options.page, _s=summary, _d=allowed_dir, _c=eff_cache: _c.load_pinned_blob(
+                            _p, _s, allowed_dir=_d
+                        )
+                    )
         else:
             loaded = _load_mongrelkv_page_compat(
                 options.page,
@@ -2191,7 +3240,25 @@ def prepare_mongrelkv_injection(
                 hmac_key=hmac_key,
                 strict_bolt_geometry=options.strict_bolt_geometry,
                 current_unix_ts=current_unix_ts,
+                max_blob_bytes=eff_max_blob,
+                max_decoded_bytes=eff_max_decoded,
             )
+            if int(loaded.nbytes) > eff_max_blob:
+                raise MongrelKVValidationError(
+                    _format_ceiling_error(
+                        f"MKKV blob length {loaded.nbytes} exceeds {eff_max_blob} bytes",
+                        _blob_limit_override_hint(int(loaded.nbytes)),
+                    )
+                )
+            if isinstance(loaded.page, MongrelKVPage):
+                dec_bytes = _mkkv_page_decoded_fp32_bytes(loaded.page)
+                if dec_bytes > eff_max_decoded:
+                    raise MongrelKVValidationError(
+                        _format_ceiling_error(
+                            f"MKKV decoded FP32 size {dec_bytes} exceeds {eff_max_decoded} bytes",
+                            _decoded_limit_override_hint(dec_bytes),
+                        )
+                    )
             if current_unix_ts is None and loaded.manifest is not None:
                 recheck_man = dict(loaded.manifest)
                 recheck_man["content_hash"] = ""
@@ -2257,6 +3324,8 @@ def prepare_mongrelkv_injection(
         policy_digest=policy_digest,
         model_key=model_key,
         page_cache=eff_cache,
+        max_blob_bytes=eff_max_blob,
+        max_decoded_bytes=eff_max_decoded,
     )
 
 
@@ -2370,6 +3439,13 @@ def hydrate_rapid_prompt_cache(
         )
 
     eff_cache = page_cache if page_cache is not None else prepared.page_cache
+    eff_max_blob = resolve_max_blob_bytes(prepared.max_blob_bytes)
+    eff_max_decoded = resolve_max_decoded_bytes(prepared.max_decoded_bytes)
+    cap_kwargs: dict[str, Any] = {}
+    if _callable_accepts_kwarg(prepare_and_hydrate_prompt_cache, "max_blob_bytes"):
+        cap_kwargs["max_blob_bytes"] = eff_max_blob
+    if _callable_accepts_kwarg(prepare_and_hydrate_prompt_cache, "max_decoded_bytes"):
+        cap_kwargs["max_decoded_bytes"] = eff_max_decoded
 
     if isinstance(page, MongrelKVPage):
         if pos_offset > 0 and page.has_local_layers:
@@ -2399,20 +3475,43 @@ def hydrate_rapid_prompt_cache(
                     raise MongrelKVCompatibilityError(
                         "Metadata-only MKKV page cannot be rebased without raw bytes"
                     )
+                parse_extra: dict[str, Any] = {}
+                if _callable_accepts_kwarg(parse_mongrelkv_page, "max_blob_bytes"):
+                    parse_extra["max_blob_bytes"] = eff_max_blob
+                if _callable_accepts_kwarg(parse_mongrelkv_page, "max_decoded_bytes"):
+                    parse_extra["max_decoded_bytes"] = eff_max_decoded
                 src_page = parse_mongrelkv_page(
-                    blob, decode_tensors=False, validate_numeric=False
+                    blob, decode_tensors=False, validate_numeric=False, **parse_extra
                 )
             page_for_hydrate = _rebase_mkkv_page_for_delta(
                 model, src_page, delta_pos=delta_pos
             )
+            hydrate_arg: Any = page_for_hydrate
+            if isinstance(prepared.loaded, LoadedMongrelKVPage):
+                rebased_manifest = (
+                    dict(prepared.loaded.manifest)
+                    if isinstance(prepared.loaded.manifest, Mapping)
+                    else None
+                )
+                if rebased_manifest is not None:
+                    rebased_manifest["captured_token_origin"] = pos_offset
+                hydrate_arg = LoadedMongrelKVPage(
+                    page=page_for_hydrate,
+                    sha256=prepared.loaded.sha256,
+                    crc32=prepared.loaded.crc32,
+                    nbytes=prepared.loaded.nbytes,
+                    manifest=rebased_manifest,
+                    source_path=prepared.loaded.source_path,
+                )
             cache, remaining, result = prepare_and_hydrate_prompt_cache(
                 model,
                 tokens,
-                page_for_hydrate,
+                hydrate_arg,
                 pos_offset=pos_offset,
                 captured_token_origin=pos_offset,
                 rope_dim=0,
                 prompt_cache=prompt_cache,
+                **cap_kwargs,
             )
             result.extra_metadata["delta_pos"] = delta_pos
         else:
@@ -2435,6 +3534,7 @@ def hydrate_rapid_prompt_cache(
                 tenant_id=prepared.tenant_id or "",
                 policy_digest=prepared.policy_digest,
                 model_key=prepared.model_key,
+                **cap_kwargs,
             )
 
         # Clear untouched SWA RotatingKVCache layers whose prefilled prefix
@@ -2445,7 +3545,7 @@ def hydrate_rapid_prompt_cache(
                 layer_cache = cache[lid]
                 max_size = getattr(layer_cache, "max_size", None)
                 if (
-                    isinstance(layer_cache, RotatingKVCache)
+                    _is_rotating_kv_cache(layer_cache)
                     and max_size is not None
                     and page.n_tokens >= int(max_size)
                 ):
@@ -2483,16 +3583,17 @@ def hydrate_rapid_prompt_cache(
             tenant_id=prepared.tenant_id or "",
             policy_digest=prepared.policy_digest,
             model_key=prepared.model_key,
+            **cap_kwargs,
         )
         cached_tokens = int(result.n_tokens)
 
-    # F7: No trailing redundant _eval_cache_arrays(cache) — mongrelkv-mlx already
+    # F7: No trailing redundant _eval_cache_arrays(cache) - mongrelkv-mlx already
     # materializes and verifies finiteness in a single batched sync.
     return cache, list(remaining), cached_tokens, result
 
 
 def _stage_kv_entry_f32(entry: Any, layer_id: int) -> tuple[mx.array, mx.array]:
-    if not isinstance(entry, (KVCache, RotatingKVCache)):
+    if not _is_any_kv_cache(entry):
         raise MongrelKVCompatibilityError(
             f"Layer {layer_id} expected KVCache for extraction, got {type(entry).__name__}"
         )
@@ -2501,7 +3602,7 @@ def _stage_kv_entry_f32(entry: Any, layer_id: int) -> tuple[mx.array, mx.array]:
             f"Layer {layer_id} KVCache is empty (offset={entry.offset})"
         )
     n_tok = int(entry.offset)
-    if isinstance(entry, RotatingKVCache) and n_tok > int(entry.max_size):
+    if _is_rotating_kv_cache(entry) and n_tok > int(entry.max_size):
         raise MongrelKVCompatibilityError(
             f"Layer {layer_id} RotatingKVCache has wrapped (offset={n_tok} > max_size={entry.max_size})"
         )
@@ -2562,56 +3663,183 @@ def extract_rapid_mkkv_page(
     quant: Any = None,
     last_layer_q8: bool = True,
     strict_bolt_geometry: bool = False,
+    max_blob_bytes: int | None = None,
+    max_decoded_bytes: int | None = None,
 ) -> bytes:
     """Extract a populated MLX prompt cache into canonical `.mkkv` v1/v2 wire bytes."""
     if not HAS_MONGRELKV:
         raise MongrelKVCompatibilityError("mongrelkv package is required for extraction")
+    eff_max_blob = resolve_max_blob_bytes(max_blob_bytes)
+    eff_max_decoded = resolve_max_decoded_bytes(max_decoded_bytes)
     caps = describe_rapid_mongrelkv_capabilities(model)
     if not caps.supports_mkkv:
         raise MongrelKVCompatibilityError(
             f"Model arch {caps.arch_family!r} does not support MKKV extraction"
         )
     eff_scope = scope or caps.supported_mkkv_scopes[0]
-    if eff_scope == GENERIC_GLOBAL_SCOPE:
+    is_mla = eff_scope == GENERIC_MLA_SCOPE
+    if is_mla:
+        target_lids = caps.mla_layers
+        if not (1 <= len(target_lids) <= MAX_GENERIC_GLOBAL_LAYERS):
+            raise MongrelKVCompatibilityError(
+                f"Model MLA layer count {len(target_lids)} invalid for generic_mla"
+            )
+    elif eff_scope == GENERIC_GLOBAL_SCOPE:
+        if caps.mla_layers:
+            raise MongrelKVCompatibilityError(
+                "MLA models must extract with scope='generic_mla', not 'generic_global'"
+            )
         target_lids = caps.global_layers
         if not (1 <= len(target_lids) <= MAX_GENERIC_GLOBAL_LAYERS):
             raise MongrelKVCompatibilityError(
                 f"Model global layer count {len(target_lids)} invalid for generic_global"
             )
     elif eff_scope in SCOPE_LAYERS:
+        if caps.mla_layers:
+            raise MongrelKVCompatibilityError(
+                f"MLA models must extract with scope='generic_mla', not {eff_scope!r}"
+            )
         target_lids = SCOPE_LAYERS[eff_scope]
     else:
         raise MongrelKVCompatibilityError(f"Unknown MKKV scope {eff_scope!r}")
     eff_quant = KvQuantKind.INT4_G32 if quant is None else (
         quant if isinstance(quant, KvQuantKind) else KvQuantKind.from_str(str(quant))
     )
-    # Batch mx.eval to 1 call across all target layers (I3).
-    staged_pairs: list[tuple[int, mx.array, mx.array]] = []
-    eval_list: list[mx.array] = []
-    for lid in target_lids:
-        if lid >= len(prompt_cache):
-            raise MongrelKVCompatibilityError(
-                f"Scope {eff_scope!r} layer {lid} out of range for cache length {len(prompt_cache)}"
-            )
-        k_s, v_s = _stage_kv_entry_f32(prompt_cache[lid], lid)
-        staged_pairs.append((lid, k_s, v_s))
-        eval_list.extend((k_s, v_s))
-    if eval_list:
-        mx.eval(*eval_list)
+    if not is_mla and eff_quant in (
+        KvQuantKind.MLA_INT4_G32_FWHT,
+        KvQuantKind.MLA_INT4_G32_FWHT_B512,
+    ):
+        raise MongrelKVCompatibilityError(
+            f"MLA quant {eff_quant.label!r} is unsupported on non-MLA scope {eff_scope!r}"
+        )
+    if is_mla and eff_quant in (
+        KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+        KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+    ):
+        raise MongrelKVCompatibilityError(
+            f"Non-MLA FWHT quant {eff_quant.label!r} is unsupported on scope 'generic_mla'"
+        )
 
-    layers_kv: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    layers_kv: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
     n_tokens: int | None = None
     n_kv_heads: int | None = None
-    for lid, k_s, v_s in staged_pairs:
-        k_thd, v_thd = _finalize_kv_entry_thd_f32(k_s, v_s, lid)
-        t_cur, h_cur, _ = k_thd.shape
-        if n_tokens is None:
-            n_tokens, n_kv_heads = int(t_cur), int(h_cur)
-        elif t_cur != n_tokens or h_cur != n_kv_heads:
-            raise MongrelKVCompatibilityError(
-                f"Layer {lid} shape {(t_cur, h_cur)} disagrees with {(n_tokens, n_kv_heads)}"
+    if is_mla:
+        model_layers = _resolve_model_layers(model)
+        assert model_layers is not None
+        staged_mla: list[tuple[int, mx.array, mx.array | None, int, int]] = []
+        eval_list: list[mx.array] = []
+        for lid in target_lids:
+            if lid >= len(prompt_cache):
+                raise MongrelKVCompatibilityError(
+                    f"Scope {eff_scope!r} layer {lid} out of range for cache length {len(prompt_cache)}"
+                )
+            entry = prompt_cache[lid]
+            if not _is_plain_kv_cache(entry):
+                raise MongrelKVCompatibilityError(
+                    f"MLA layer {lid} expected KVCache for extraction, got {type(entry).__name__}"
+                )
+            if entry.keys is None or entry.offset <= 0:
+                raise MongrelKVCompatibilityError(
+                    f"MLA layer {lid} KVCache is empty (offset={entry.offset})"
+                )
+            kv_lora_rank, qk_rope_head_dim = _get_mla_layer_dims(
+                getattr(model_layers[lid], "self_attn", None)
             )
-        layers_kv[lid] = (k_thd, v_thd)
+            if eff_quant == KvQuantKind.MLA_INT4_G32_FWHT_B512 and (
+                kv_lora_rank != MLA_B512_ROT_DIM
+                or qk_rope_head_dim != (MLA_B512_HEAD_DIM - MLA_B512_ROT_DIM)
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"MLA layer {lid} quant mla_int4_g32_fwht_b512 requires exact "
+                    f"(kv_lora_rank=512, qk_rope_head_dim=64), got ({kv_lora_rank}, {qk_rope_head_dim})"
+                )
+            n_tok = int(entry.offset)
+            c_kv_sl = entry.keys[:, :, :n_tok, :].astype(mx.float32)
+            eval_list.append(c_kv_sl)
+            k_pe_sl: mx.array | None = None
+            if qk_rope_head_dim > 0:
+                if entry.values is None:
+                    raise MongrelKVCompatibilityError(
+                        f"MLA layer {lid} KVCache values (k_pe) is empty"
+                    )
+                k_pe_sl = entry.values[:, :, :n_tok, :].astype(mx.float32)
+                eval_list.append(k_pe_sl)
+            staged_mla.append((lid, c_kv_sl, k_pe_sl, kv_lora_rank, qk_rope_head_dim))
+        if eval_list:
+            mx.eval(*eval_list)
+
+        for lid, c_kv_sl, k_pe_sl, kv_lora_rank, qk_rope_head_dim in staged_mla:
+            c_np = np.asarray(c_kv_sl, dtype=np.float32)
+            if (
+                c_np.ndim != 4
+                or c_np.shape[0] != 1
+                or c_np.shape[1] != 1
+                or c_np.shape[3] != kv_lora_rank
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"MLA layer {lid} c_kv shape {c_np.shape} != (1, 1, T, {kv_lora_rank})"
+                )
+            c_thd = np.ascontiguousarray(
+                np.transpose(c_np[0], (1, 0, 2)), dtype=np.float32
+            )
+            _check_finite_numpy(c_thd)
+            if qk_rope_head_dim > 0:
+                assert k_pe_sl is not None
+                p_np = np.asarray(k_pe_sl, dtype=np.float32)
+                if (
+                    p_np.ndim != 4
+                    or p_np.shape[0] != 1
+                    or p_np.shape[1] != 1
+                    or p_np.shape[2] != c_np.shape[2]
+                    or p_np.shape[3] != qk_rope_head_dim
+                ):
+                    raise MongrelKVCompatibilityError(
+                        f"MLA layer {lid} k_pe shape {p_np.shape} != "
+                        f"(1, 1, {c_np.shape[2]}, {qk_rope_head_dim})"
+                    )
+                p_thd = np.ascontiguousarray(
+                    np.transpose(p_np[0], (1, 0, 2)), dtype=np.float32
+                )
+                _check_finite_numpy(p_thd)
+                mla_thd = np.ascontiguousarray(
+                    np.concatenate([c_thd, p_thd], axis=-1), dtype=np.float32
+                )
+            else:
+                mla_thd = c_thd
+            t_cur = int(mla_thd.shape[0])
+            if n_tokens is None:
+                n_tokens = t_cur
+            elif t_cur != n_tokens:
+                raise MongrelKVCompatibilityError(
+                    f"MLA layer {lid} n_tokens={t_cur} disagrees with {n_tokens}"
+                )
+            layers_kv[lid] = (mla_thd, None)
+        n_kv_heads = 1
+    else:
+        # Batch mx.eval to 1 call across all target layers (I3).
+        staged_pairs: list[tuple[int, mx.array, mx.array]] = []
+        eval_list = []
+        for lid in target_lids:
+            if lid >= len(prompt_cache):
+                raise MongrelKVCompatibilityError(
+                    f"Scope {eff_scope!r} layer {lid} out of range for cache length {len(prompt_cache)}"
+                )
+            k_s, v_s = _stage_kv_entry_f32(prompt_cache[lid], lid)
+            staged_pairs.append((lid, k_s, v_s))
+            eval_list.extend((k_s, v_s))
+        if eval_list:
+            mx.eval(*eval_list)
+
+        for lid, k_s, v_s in staged_pairs:
+            k_thd, v_thd = _finalize_kv_entry_thd_f32(k_s, v_s, lid)
+            t_cur, h_cur, _ = k_thd.shape
+            if n_tokens is None:
+                n_tokens, n_kv_heads = int(t_cur), int(h_cur)
+            elif t_cur != n_tokens or h_cur != n_kv_heads:
+                raise MongrelKVCompatibilityError(
+                    f"Layer {lid} shape {(t_cur, h_cur)} disagrees with {(n_tokens, n_kv_heads)}"
+                )
+            layers_kv[lid] = (k_thd, v_thd)
 
     assert n_tokens is not None and n_kv_heads is not None
     if eff_scope == GENERIC_GLOBAL_SCOPE:
@@ -2622,32 +3850,82 @@ def extract_rapid_mkkv_page(
             version=version,
             n_tokens=n_tokens,
             n_kv_heads=n_kv_heads,
-            layers_kv=layers_kv,
+            layers_kv=layers_kv,  # type: ignore[arg-type]
             quant=eff_quant,
             layer_quants=layer_quants,
             strict_bolt_geometry=strict_bolt_geometry,
+            max_blob_bytes=eff_max_blob,
+            max_decoded_bytes=eff_max_decoded,
         )
     if version == 1:
-        return encode_mkkv_v1(
+        _precheck_encode_mkkv_caps(
+            version=1,
+            scope=eff_scope,
+            n_tokens=n_tokens,
+            n_kv_heads=n_kv_heads,
+            layers_kv=layers_kv,
+            layer_quants={lid: eff_quant for lid in target_lids},
+            eff_max_blob=eff_max_blob,
+            eff_max_decoded=eff_max_decoded,
+        )
+        extra_v1: dict[str, Any] = {}
+        if _callable_accepts_kwarg(encode_mkkv_v1, "max_blob_bytes"):
+            extra_v1["max_blob_bytes"] = eff_max_blob
+        if _callable_accepts_kwarg(encode_mkkv_v1, "max_decoded_bytes"):
+            extra_v1["max_decoded_bytes"] = eff_max_decoded
+        out_v1 = encode_mkkv_v1(
             scope=eff_scope,
             quant=eff_quant,
             n_tokens=n_tokens,
             layers_kv=layers_kv,
             n_kv_heads=n_kv_heads,
             strict_bolt_geometry=strict_bolt_geometry,
+            **extra_v1,
         )
+        if len(out_v1) > eff_max_blob:
+            raise MongrelKVValidationError(
+                _format_ceiling_error(
+                    f"MKKV wire blob size {len(out_v1)} exceeds {eff_max_blob} bytes",
+                    _blob_limit_override_hint(len(out_v1)),
+                )
+            )
+        return out_v1
     if version == 2:
         layer_quants = {lid: eff_quant for lid in target_lids}
         if last_layer_q8 and target_lids:
             layer_quants[target_lids[-1]] = KvQuantKind.INT8_G32
-        return encode_mkkv_v2(
+        _precheck_encode_mkkv_caps(
+            version=2,
+            scope=eff_scope,
+            n_tokens=n_tokens,
+            n_kv_heads=n_kv_heads,
+            layers_kv=layers_kv,
+            layer_quants=layer_quants,
+            eff_max_blob=eff_max_blob,
+            eff_max_decoded=eff_max_decoded,
+        )
+        extra_v2: dict[str, Any] = {}
+        if _callable_accepts_kwarg(encode_mkkv_v2, "max_blob_bytes"):
+            extra_v2["max_blob_bytes"] = eff_max_blob
+        if _callable_accepts_kwarg(encode_mkkv_v2, "max_decoded_bytes"):
+            extra_v2["max_decoded_bytes"] = eff_max_decoded
+        out_v2 = encode_mkkv_v2(
             scope=eff_scope,
             n_tokens=n_tokens,
             layers_kv=layers_kv,
             layer_quants=layer_quants,
             n_kv_heads=n_kv_heads,
             strict_bolt_geometry=strict_bolt_geometry,
+            **extra_v2,
         )
+        if len(out_v2) > eff_max_blob:
+            raise MongrelKVValidationError(
+                _format_ceiling_error(
+                    f"MKKV wire blob size {len(out_v2)} exceeds {eff_max_blob} bytes",
+                    _blob_limit_override_hint(len(out_v2)),
+                )
+            )
+        return out_v2
     raise MongrelKVValidationError(f"Unsupported MKKV version {version}")
 
 
@@ -2741,7 +4019,7 @@ def extract_rapid_mhsp_page(
     for lid in range(n_layers):
         entry = prompt_cache[lid]
         if lid in caps.global_layers:
-            if isinstance(entry, CacheList):
+            if _is_cache_list(entry):
                 kv_c, idx_c = entry[0], entry[1]
             else:
                 kv_c, idx_c = entry, None
@@ -2759,7 +4037,7 @@ def extract_rapid_mhsp_page(
                 eval_list.extend((raw_k_mx, blk_v_mx))
             pending_qsa[lid] = (k_s, v_s, raw_k_mx, blk_v_mx)
         else:
-            if not isinstance(entry, ArraysCache) or len(entry.cache) < 2:
+            if not _is_arrays_cache(entry) or len(entry.cache) < 2:
                 raise MongrelKVCompatibilityError(
                     f"MHSP GDN layer {lid} requires populated ArraysCache(size>=2)"
                 )
@@ -3005,14 +4283,14 @@ def extract_rapid_chsp_page(
     pending_attn: list[tuple[int, mx.array, mx.array]] = []
     eval_list: list[mx.array] = []
     for c_idx, entry in enumerate(prompt_cache):
-        if isinstance(entry, ArraysCache):
+        if _is_arrays_cache(entry):
             if len(entry.cache) < 2 or entry[0] is None or entry[1] is None:
                 raise MongrelKVCompatibilityError(f"CHSP Mamba cache[{c_idx}] is empty")
             conv_mx = entry[0][0].astype(mx.float32)
             ssm_mx = entry[1][0].astype(mx.float32)
             pending_mamba.append((conv_mx, ssm_mx))
             eval_list.extend((conv_mx, ssm_mx))
-        elif isinstance(entry, KVCache) and not isinstance(entry, RotatingKVCache):
+        elif _is_plain_kv_cache(entry):
             k_s, v_s = _stage_kv_entry_f32(entry, c_idx)
             pending_attn.append((c_idx, k_s, v_s))
             eval_list.extend((k_s, v_s))

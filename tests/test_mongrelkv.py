@@ -1805,7 +1805,7 @@ class TestRapidMLXMongrelKV(unittest.TestCase):
 
             lin_page = MongrelKVPage(
                 version=1,
-                scope="fa_0",
+                scope="generic_global",
                 n_tokens=3,
                 n_kv_heads=2,
                 is_mixed_v2=False,
@@ -3499,11 +3499,23 @@ class TestRapidMLXMongrelKV(unittest.TestCase):
                     model_key="llama-gpu",
                     page_cache=cache,
                 )
-                self.assertEqual(cache.stats["digest_hits"], 1)
+                self.assertEqual(cache.stats["stat_fast_path_hits"], 1)
+                self.assertIsNone(prep2.raw_blob)
                 pc2, _, _, _ = rapid_mk.hydrate_rapid_prompt_cache(
                     model, [1, 2, 3], prep2, page_cache=cache
                 )
                 self.assertEqual(cache.stats["hydrated_hits"], 1)
+
+                prep_strict = rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="s8.mkkv"),
+                    allowed_dir=tp,
+                    model=model,
+                    model_key="llama-gpu",
+                    page_cache=cache,
+                    strict_disk_reverify=True,
+                )
+                self.assertEqual(cache.stats["digest_hits"], 1)
+                self.assertIsNotNone(prep_strict.raw_blob)
 
             ref_page = parse_mkkv(blob)
             for layer in ref_page.layers:
@@ -3530,6 +3542,1400 @@ class TestRapidMLXMongrelKV(unittest.TestCase):
                     model_key="llama-gpu",
                     page_cache=cache,
                 )
+
+    def _make_small_llama_model(
+        self, *, n_layers: int = 2, n_kv_heads: int = 2, head_dim: int = 32
+    ):
+        from mlx_lm.models import llama as llama_mod
+
+        n_heads = max(n_kv_heads, 4)
+        cfg = llama_mod.ModelArgs(
+            model_type="llama",
+            hidden_size=n_heads * head_dim,
+            num_hidden_layers=n_layers,
+            intermediate_size=n_heads * head_dim * 2,
+            num_attention_heads=n_heads,
+            rms_norm_eps=1e-5,
+            vocab_size=128,
+            head_dim=head_dim,
+            num_key_value_heads=n_kv_heads,
+        )
+        return llama_mod.Model(cfg)
+
+    def test_backport_stat_verified_hydrated_first_fast_path_and_telemetry(self):
+        import time
+        from unittest import mock
+        from fastapi import HTTPException
+        from mongrelkv_mlx import hydrate as _mlx_hyd
+
+        self.assertEqual(rapid_mk.DEFAULT_HYDRATED_CACHE_MAX_BYTES, 2 * 1024 * 1024 * 1024)
+        self.assertEqual(rapid_mk.DEFAULT_PATH_META_CACHE_MAX_ENTRIES, 1024)
+        self.assertEqual(rapid_mk.DEFAULT_PATH_META_CACHE_MAX_BYTES, 16 * 1024 * 1024)
+
+        rng = np.random.default_rng(701)
+        model = self._make_small_llama_model(n_layers=2, n_kv_heads=2, head_dim=32)
+        blob1 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv={
+                lid: (
+                    rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.4,
+                    rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.4,
+                )
+                for lid in (0, 1)
+            },
+            layer_quants={0: KvQuantKind.INT4_G32, 1: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        blob2 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv={
+                lid: (
+                    rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.6,
+                    rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.6,
+                )
+                for lid in (0, 1)
+            },
+            layer_quants={0: KvQuantKind.INT4_G32, 1: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        self.assertEqual(len(blob1), len(blob2))
+        sha1 = compute_sha256_hex(blob1)
+        crc1 = compute_crc32(blob1)
+        sha2 = compute_sha256_hex(blob2)
+        self.assertNotEqual(sha1, sha2)
+
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            p = tp / "doc.mkkv"
+            p.write_bytes(blob1)
+
+            cache = rapid_mk.MongrelKVPageCache()
+            self.assertFalse(cache.immutable_page_cache)
+            self.assertFalse(cache.strict_disk_reverify)
+            self.assertEqual(cache.hydrated_cache.max_bytes, 2 * 1024 * 1024 * 1024)
+
+            prep1 = rapid_mk.prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    page="doc.mkkv",
+                    tenant_id="tenant-a",
+                    expected_sha256=sha1,
+                    expected_crc32=crc1,
+                ),
+                allowed_dir=tp,
+                model=model,
+                model_key="llama-stat",
+                page_cache=cache,
+            )
+            pc1, _, _, hr1 = rapid_mk.hydrate_rapid_prompt_cache(
+                model, [1, 2, 3], prep1, page_cache=cache
+            )
+            self.assertFalse(hr1.extra_metadata["hydrated_cache_hit"])
+
+            # Warm hydrated hit skips disk blob read and SHA-256 re-hashing completely.
+            read_calls = 0
+            sha_calls = 0
+            orig_read = rapid_mk.MongrelKVPageCache._read_page_bundle_with_id
+            orig_sha = _mlx_hyd.compute_sha256_hex
+
+            def _count_read(*a, **kw):
+                nonlocal read_calls
+                read_calls += 1
+                return orig_read(*a, **kw)
+
+            def _count_sha(data):
+                nonlocal sha_calls
+                sha_calls += 1
+                return orig_sha(data)
+
+            with (
+                mock.patch.object(
+                    rapid_mk.MongrelKVPageCache,
+                    "_read_page_bundle_with_id",
+                    side_effect=_count_read,
+                ),
+                mock.patch.object(_mlx_hyd, "compute_sha256_hex", side_effect=_count_sha),
+            ):
+                prep2 = rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        page="doc.mkkv",
+                        tenant_id="tenant-a",
+                        expected_sha256=sha1,
+                        expected_crc32=crc1,
+                    ),
+                    allowed_dir=tp,
+                    model=model,
+                    model_key="llama-stat",
+                    page_cache=cache,
+                )
+                self.assertEqual(read_calls, 0)
+                self.assertEqual(sha_calls, 0)
+                self.assertIsNone(prep2.raw_blob)
+                self.assertEqual(cache.stats["stat_fast_path_hits"], 1)
+                pc2, _, _, hr2 = rapid_mk.hydrate_rapid_prompt_cache(
+                    model, [1, 2, 3], prep2, page_cache=cache
+                )
+                self.assertTrue(hr2.extra_metadata["hydrated_cache_hit"])
+                self.assertEqual(read_calls, 0)
+                self.assertEqual(sha_calls, 0)
+
+            for lid in (0, 1):
+                np.testing.assert_array_equal(
+                    np.asarray(pc1[lid].keys[:, :, : pc1[lid].offset, :], dtype=np.float32),
+                    np.asarray(pc2[lid].keys[:, :, : pc2[lid].offset, :], dtype=np.float32),
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(pc1[lid].values[:, :, : pc1[lid].offset, :], dtype=np.float32),
+                    np.asarray(pc2[lid].values[:, :, : pc2[lid].offset, :], dtype=np.float32),
+                )
+
+            # Warm pin mismatch rejects fail-closed with HTTP 400.
+            with self.assertRaises(HTTPException) as ctx_sha:
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        page="doc.mkkv", tenant_id="tenant-a", expected_sha256="0" * 64
+                    ),
+                    allowed_dir=tp,
+                    model=model,
+                    model_key="llama-stat",
+                    page_cache=cache,
+                )
+            self.assertEqual(ctx_sha.exception.status_code, 400)
+            with self.assertRaises(HTTPException) as ctx_crc:
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        page="doc.mkkv", tenant_id="tenant-a", expected_crc32=crc1 ^ 1
+                    ),
+                    allowed_dir=tp,
+                    model=model,
+                    model_key="llama-stat",
+                    page_cache=cache,
+                )
+            self.assertEqual(ctx_crc.exception.status_code, 400)
+
+            # strict_disk_reverify=True (kwarg & env) forces disk re-read.
+            read_calls = 0
+            with mock.patch.object(
+                rapid_mk.MongrelKVPageCache,
+                "_read_page_bundle_with_id",
+                side_effect=_count_read,
+            ):
+                prep_s = rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="doc.mkkv", tenant_id="tenant-a"),
+                    allowed_dir=tp,
+                    model=model,
+                    model_key="llama-stat",
+                    page_cache=cache,
+                    strict_disk_reverify=True,
+                )
+                self.assertEqual(read_calls, 1)
+                self.assertIsNotNone(prep_s.raw_blob)
+
+            with mock.patch.dict(os.environ, {"MONGRELKV_STRICT_DISK_REVERIFY": "1"}):
+                pc_env = rapid_mk.MongrelKVPageCache()
+                self.assertTrue(pc_env.strict_disk_reverify)
+                read_calls = 0
+                with mock.patch.object(
+                    rapid_mk.MongrelKVPageCache,
+                    "_read_page_bundle_with_id",
+                    side_effect=_count_read,
+                ):
+                    rapid_mk.prepare_mongrelkv_injection(
+                        MongrelKVRequestOptions(page="doc.mkkv", tenant_id="tenant-a"),
+                        allowed_dir=tp,
+                        model=model,
+                        model_key="llama-stat",
+                        page_cache=pc_env,
+                    )
+                    self.assertEqual(read_calls, 1)
+                    self.assertEqual(len(pc_env.path_meta_cache), 0)
+
+            # Tenant isolation + invalidate_tenant.
+            prep_tb = rapid_mk.prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="doc.mkkv", tenant_id="tenant-b"),
+                allowed_dir=tp,
+                model=model,
+                model_key="llama-stat",
+                page_cache=cache,
+            )
+            rapid_mk.hydrate_rapid_prompt_cache(model, [1, 2, 3], prep_tb, page_cache=cache)
+            cache.invalidate_tenant("tenant-b")
+            self.assertEqual(len(cache.path_meta_cache), 1)
+            prep_ta_still = rapid_mk.prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="doc.mkkv", tenant_id="tenant-a"),
+                allowed_dir=tp,
+                model=model,
+                model_key="llama-stat",
+                page_cache=cache,
+            )
+            self.assertIsNone(prep_ta_still.raw_blob)
+
+            # Symlink rejected fail-closed in stat path.
+            sym = tp / "sym.mkkv"
+            os.symlink(p, sym)
+            with self.assertRaises(HTTPException) as ctx_sym:
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="sym.mkkv", tenant_id="tenant-a"),
+                    allowed_dir=tp,
+                    model=model,
+                    model_key="llama-stat",
+                    page_cache=cache,
+                )
+            self.assertEqual(ctx_sym.exception.status_code, 400)
+
+            # Same-size in-place overwrite + mtime restore (ctime change) detects mutation fail-closed.
+            st_orig = os.stat(p)
+            time.sleep(0.02)
+            wfd = os.open(str(p), os.O_WRONLY)
+            try:
+                os.write(wfd, blob2)
+            finally:
+                os.close(wfd)
+            os.utime(p, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
+            st_after = os.stat(p)
+            self.assertEqual(st_after.st_ino, st_orig.st_ino)
+            self.assertEqual(st_after.st_size, st_orig.st_size)
+            self.assertEqual(st_after.st_mtime_ns, st_orig.st_mtime_ns)
+            self.assertNotEqual(st_after.st_ctime_ns, st_orig.st_ctime_ns)
+
+            ev_before = cache.stats["stat_stale_evictions"]
+            with self.assertRaises(HTTPException):
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        page="doc.mkkv", tenant_id="tenant-a", expected_sha256=sha1
+                    ),
+                    allowed_dir=tp,
+                    model=model,
+                    model_key="llama-stat",
+                    page_cache=cache,
+                )
+            self.assertEqual(cache.stats["stat_stale_evictions"], ev_before + 1)
+
+            prep_new = rapid_mk.prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="doc.mkkv", tenant_id="tenant-a"),
+                allowed_dir=tp,
+                model=model,
+                model_key="llama-stat",
+                page_cache=cache,
+            )
+            self.assertEqual(prep_new.page_sha256, sha2)
+            self.assertIsNotNone(prep_new.raw_blob)
+
+            # Telemetry helper reports all caches + stat_fast_path.
+            old_default = rapid_mk._DEFAULT_PAGE_CACHE
+            try:
+                rapid_mk.configure_default_mongrelkv_page_cache(
+                    hydrated_cache_max_bytes=2 * 1024 * 1024 * 1024,
+                    strict_disk_reverify=False,
+                )
+                stats_all = rapid_mk.get_mongrelkv_cache_stats()
+                self.assertIn("hydrated_cache", stats_all)
+                self.assertIn("path_meta_cache", stats_all)
+                self.assertIn("stat_fast_path", stats_all)
+                self.assertEqual(
+                    stats_all["hydrated_cache"]["max_bytes"], 2 * 1024 * 1024 * 1024
+                )
+            finally:
+                rapid_mk._DEFAULT_PAGE_CACHE = old_default
+
+    def test_backport_vlm_cache_classes_quantized_dtype_forwarding_and_diffusion_guard(self):
+        import asyncio
+        from fastapi import HTTPException
+        import mlx.nn as nn
+        from rapid_mlx.engine.batched import BatchedEngine
+        from rapid_mlx.models.mlx_vlm_vendored import cache as vlm_vendored_cache
+        from rapid_mlx.runtime.diffusion_lane import DiffusionEngine
+
+        # 1. Vendored mlx_vlm cache classes + synthetic mlx_vlm.models.cache classes recognized.
+        vk = vlm_vendored_cache.KVCache()
+        vr = vlm_vendored_cache.RotatingKVCache(max_size=4)
+        va = vlm_vendored_cache.ArraysCache(2)
+        vl = vlm_vendored_cache.CacheList(vk, va)
+        self.assertTrue(rapid_mk._is_plain_kv_cache(vk))
+        self.assertFalse(rapid_mk._is_rotating_kv_cache(vk))
+        self.assertTrue(rapid_mk._is_any_kv_cache(vk))
+        self.assertTrue(rapid_mk._is_rotating_kv_cache(vr))
+        self.assertFalse(rapid_mk._is_plain_kv_cache(vr))
+        self.assertTrue(rapid_mk._is_any_kv_cache(vr))
+        self.assertTrue(rapid_mk._is_arrays_cache(va))
+        self.assertTrue(rapid_mk._is_cache_list(vl))
+
+        SynthVlmKV = type("KVCache", (object,), {"__module__": "mlx_vlm.models.cache"})
+        SynthVlmRot = type(
+            "RotatingKVCache", (SynthVlmKV,), {"__module__": "mlx_vlm.models.cache"}
+        )
+        SynthVlmArr = type("ArraysCache", (object,), {"__module__": "mlx_vlm.models.cache"})
+        SynthVlmList = type("CacheList", (object,), {"__module__": "mlx_vlm.models.cache"})
+        self.assertTrue(rapid_mk._is_plain_kv_cache(SynthVlmKV()))
+        self.assertTrue(rapid_mk._is_rotating_kv_cache(SynthVlmRot()))
+        self.assertFalse(rapid_mk._is_plain_kv_cache(SynthVlmRot()))
+        self.assertTrue(rapid_mk._is_arrays_cache(SynthVlmArr()))
+        self.assertTrue(rapid_mk._is_cache_list(SynthVlmList()))
+
+        # 2. 4-bit quantized VLM SharedTextModel wrapper infers bfloat16 (not uint32/float32).
+        quant_embed = SimpleNamespace(
+            weight=mx.zeros((16, 4), dtype=mx.uint32),
+            scales=mx.ones((16, 1), dtype=mx.bfloat16),
+        )
+        swa_layer = SimpleNamespace(
+            layer_type="sliding_attention",
+            input_layernorm=SimpleNamespace(weight=mx.ones((32,), dtype=mx.bfloat16)),
+            self_attn=SimpleNamespace(
+                n_kv_heads=2,
+                head_dim=32,
+                is_sliding=True,
+                rope=nn.RoPE(32, traditional=False, base=10000.0),
+            ),
+        )
+        glob_layer = SimpleNamespace(
+            layer_type="full_attention",
+            input_layernorm=SimpleNamespace(weight=mx.ones((32,), dtype=mx.bfloat16)),
+            self_attn=SimpleNamespace(
+                n_kv_heads=2,
+                head_dim=32,
+                is_sliding=False,
+                rope=nn.RoPE(32, traditional=False, base=1000000.0),
+            ),
+        )
+        inner_lm = SimpleNamespace(
+            model=SimpleNamespace(
+                embed_tokens=quant_embed,
+                layers=[swa_layer, glob_layer],
+            ),
+            args=SimpleNamespace(model_type="gemma4_text", vocab_size=32),
+            make_cache=lambda: [
+                vlm_vendored_cache.RotatingKVCache(max_size=4),
+                vlm_vendored_cache.KVCache(),
+            ],
+        )
+
+        class _SharedVlmTextModel:
+            def __init__(self, lm):
+                self._model = lm
+                self.layers = lm.model.layers
+                self.args = lm.args
+
+            def make_cache(self):
+                return self._model.make_cache()
+
+            def __call__(self, inputs, cache=None):
+                b, t = inputs.shape
+                if cache is not None:
+                    z = mx.zeros((b, 2, t, 32), dtype=mx.bfloat16)
+                    for c in cache:
+                        c.update_and_fetch(z, z)
+                return mx.zeros((b, t, 32), dtype=mx.bfloat16)
+
+        vlm_text_model = _SharedVlmTextModel(inner_lm)
+        self.assertEqual(rapid_mk._infer_model_dtype_name_pure(vlm_text_model), "bfloat16")
+        self.assertEqual(rapid_mk._infer_model_dtype(vlm_text_model), mx.bfloat16)
+        caps = rapid_mk.describe_rapid_mongrelkv_capabilities(vlm_text_model)
+        self.assertEqual(caps.arch_family, "gemma4")
+        self.assertTrue(caps.supports_mkkv)
+        self.assertEqual(caps.global_layers, (1,))
+        self.assertEqual(caps.swa_layers, (0,))
+
+        # resolve_engine_mlx_model resolves VLM shared text engine cleanly.
+        fake_vlm_engine = SimpleNamespace(
+            _is_mllm=True,
+            _engine=SimpleNamespace(scheduler=SimpleNamespace(model=vlm_text_model)),
+            _mllm_scheduler=object(),
+        )
+        self.assertIs(rapid_mk.resolve_engine_mlx_model(fake_vlm_engine), vlm_text_model)
+        rapid_mk._check_runtime_compatibility(fake_vlm_engine)
+
+        # MLLM-only scheduler without shared text engine rejects fail-closed.
+        fake_mllm_only = SimpleNamespace(
+            _is_mllm=True, _engine=None, _mllm_scheduler=object()
+        )
+        with self.assertRaises(HTTPException) as ctx_mllm:
+            rapid_mk._check_runtime_compatibility(fake_mllm_only)
+        self.assertEqual(ctx_mllm.exception.status_code, 400)
+
+        # Hydrate & extract with vendored VLM cache classes (incl. pos_offset > 0 SWA expiry).
+        rng = np.random.default_rng(702)
+        blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=5,
+            layers_kv={
+                1: (
+                    rng.standard_normal((5, 2, 32)).astype(np.float32) * 0.25,
+                    rng.standard_normal((5, 2, 32)).astype(np.float32) * 0.25,
+                )
+            },
+            layer_quants={1: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            (tp / "vlm.mkkv").write_bytes(blob)
+            prep = rapid_mk.prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="vlm.mkkv", pos_offset=2),
+                allowed_dir=tp,
+                model=vlm_text_model,
+                model_key="gemma4-vlm",
+                page_cache=rapid_mk.MongrelKVPageCache(),
+            )
+            pc, rem, cached_tok, hr = rapid_mk.hydrate_rapid_prompt_cache(
+                vlm_text_model, [1, 2, 3, 4], prep
+            )
+            self.assertEqual(cached_tok, 7)
+            self.assertEqual(rem, [3, 4])
+            self.assertEqual(pc[1].offset, 7)
+            self.assertEqual(pc[1].keys.dtype, mx.bfloat16)
+            # n_tokens (5) >= SWA max_size (4) clears expired vendored RotatingKVCache!
+            self.assertEqual(pc[0].offset, 0)
+            self.assertIsNone(pc[0].keys)
+            extracted = rapid_mk.extract_rapid_mkkv_page(
+                vlm_text_model, pc, scope="generic_global", quant=KvQuantKind.INT8_G32
+            )
+            parsed_ext = parse_mkkv(extracted)
+            self.assertEqual(parsed_ext.n_tokens, 7)
+            self.assertEqual(parsed_ext.layer_ids, (1,))
+
+        # 3. BatchedEngine forwards mongrel_kv on text-only VLM generate/stream_generate and rejects media.
+        recorded_calls: list[tuple[str, Any]] = []
+
+        class _StubTextEngine:
+            async def generate(self, *args, **kwargs):
+                recorded_calls.append(("generate", kwargs.get("mongrel_kv")))
+                return SimpleNamespace(
+                    output_text="ok",
+                    output_token_ids=[1],
+                    finish_reason="stop",
+                    prompt_tokens=1,
+                    completion_tokens=1,
+                    cached_tokens=0,
+                    prompt_tps=1.0,
+                    generation_tps=1.0,
+                    time_to_first_token=0.0,
+                    logprobs=None,
+                )
+
+            async def add_request(self, *args, **kwargs):
+                recorded_calls.append(("stream_generate", kwargs.get("mongrel_kv")))
+                return "req-vlm-1"
+
+            async def stream_outputs(self, request_id):
+                yield SimpleNamespace(
+                    new_text="ok",
+                    output_text="ok",
+                    output_token_ids=[1],
+                    new_token_ids=[1],
+                    finished=True,
+                    finish_reason="stop",
+                    prompt_tokens=1,
+                    completion_tokens=1,
+                    cached_tokens=0,
+                    prompt_tps=1.0,
+                    generation_tps=1.0,
+                    time_to_first_token=0.0,
+                    logprobs=None,
+                )
+
+            async def abort_request(self, request_id):
+                return None
+
+        be = BatchedEngine.__new__(BatchedEngine)
+        be._loaded = True
+        be._is_mllm = True
+        be._engine = _StubTextEngine()
+        be._mllm_scheduler = object()
+        be._model_type = "gemma4"
+        be._ensure_generation_admission = lambda: (None, False)
+        be._transfer_admission_to_scheduler = lambda *a, **kw: None
+        be.release_admission_reservation = lambda: None
+        be._muse_wire_model = lambda: False
+        be._route_tokens_for_channels = (
+            lambda toks, fallback_text="", **kw: (None, fallback_text, None)
+        )
+        be._post_process = lambda text, **kw: SimpleNamespace(
+            content=text, reasoning=None, tool_calls=None
+        )
+        be._has_reasoning_parser = lambda: False
+        be._has_tool_parser = lambda: False
+        sentinel_mk = object()
+
+        async def _run_forwarding():
+            await be.generate("hello", mongrel_kv=sentinel_mk)
+            async for _ in be.stream_generate("hello", mongrel_kv=sentinel_mk):
+                pass
+
+        asyncio.run(_run_forwarding())
+        self.assertEqual(
+            recorded_calls,
+            [
+                ("generate", sentinel_mk),
+                ("stream_generate", sentinel_mk),
+            ],
+        )
+
+        # With images present, BatchedEngine routes to MLLM path and rejects mongrel_kv fail-closed!
+        async def _run_with_media():
+            await be.generate("hello", images=["img.png"], mongrel_kv=sentinel_mk)
+
+        with self.assertRaisesRegex(ValueError, "MLLM"):
+            asyncio.run(_run_with_media())
+
+        # 4. DiffusionEngine and _check_runtime_compatibility fail closed on MongrelKV.
+        diff_eng = DiffusionEngine.__new__(DiffusionEngine)
+        diff_eng._diffusion_family = "llada"
+        with self.assertRaises(HTTPException) as ctx_diff:
+            rapid_mk._check_runtime_compatibility(diff_eng)
+        self.assertEqual(ctx_diff.exception.status_code, 400)
+        self.assertIn("diffusion", ctx_diff.exception.detail.lower())
+
+        async def _run_diff_chat():
+            async for _ in diff_eng.stream_chat(
+                [{"role": "user", "content": "hi"}], mongrel_kv=sentinel_mk
+            ):
+                pass
+
+        async def _run_diff_gen():
+            async for _ in diff_eng.stream_generate("hi", mongrel_kv=sentinel_mk):
+                pass
+
+        with self.assertRaisesRegex(ValueError, "diffusion"):
+            asyncio.run(_run_diff_chat())
+        with self.assertRaisesRegex(ValueError, "diffusion"):
+            asyncio.run(_run_diff_gen())
+
+    def test_backport_wrapper_byte_caps_and_exact_minimum_ceiling_hints(self):
+        import re
+        from unittest import mock
+        from fastapi import HTTPException
+        from mongrelkv import MongrelKVValidationError
+
+        # 1. Wrapper env var + kwarg resolvers and fail-closed validation.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MONGRELKV_MAX_BLOB_BYTES", None)
+            os.environ.pop("MLX_MONGRELKV_MAX_BLOB_BYTES", None)
+            os.environ.pop("MONGRELKV_MAX_DECODED_BYTES", None)
+            os.environ.pop("MLX_MONGRELKV_MAX_DECODED_BYTES", None)
+            self.assertEqual(
+                rapid_mk.resolve_max_blob_bytes(), rapid_mk.MAX_MONGREL_KV_BLOB_BYTES
+            )
+            self.assertEqual(
+                rapid_mk.resolve_max_decoded_bytes(), rapid_mk.MAX_DECODED_BYTES
+            )
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MONGRELKV_MAX_BLOB_BYTES": "1048576",
+                "MONGRELKV_MAX_DECODED_BYTES": "2097152",
+            },
+        ):
+            self.assertEqual(rapid_mk.resolve_max_blob_bytes(), 1048576)
+            self.assertEqual(rapid_mk.resolve_max_decoded_bytes(), 2097152)
+            self.assertEqual(rapid_mk.resolve_max_blob_bytes(4096), 4096)
+            self.assertEqual(rapid_mk.resolve_max_decoded_bytes(8192), 8192)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MLX_MONGRELKV_MAX_BLOB_BYTES": "65536",
+                "MLX_MONGRELKV_MAX_DECODED_BYTES": "131072",
+            },
+        ):
+            os.environ.pop("MONGRELKV_MAX_BLOB_BYTES", None)
+            os.environ.pop("MONGRELKV_MAX_DECODED_BYTES", None)
+            self.assertEqual(rapid_mk.resolve_max_blob_bytes(), 65536)
+            self.assertEqual(rapid_mk.resolve_max_decoded_bytes(), 131072)
+
+        # Conflicting env aliases fail closed.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MONGRELKV_MAX_BLOB_BYTES": "65536",
+                "MLX_MONGRELKV_MAX_BLOB_BYTES": "32768",
+            },
+        ):
+            with self.assertRaises(MongrelKVValidationError):
+                rapid_mk.resolve_max_blob_bytes()
+
+        # Malformed, non-positive, bool, and > 1 TiB values fail closed.
+        for bad in (0, -1, True, "nope", (1 << 40) + 1):
+            with self.assertRaises(MongrelKVValidationError):
+                rapid_mk.resolve_max_blob_bytes(bad)  # type: ignore[arg-type]
+            with self.assertRaises(MongrelKVValidationError):
+                rapid_mk.resolve_max_decoded_bytes(bad)  # type: ignore[arg-type]
+
+        # Hard-cap hint for > 1 TiB required bytes.
+        self.assertIn(
+            "hard maximum",
+            rapid_mk._blob_limit_override_hint((1 << 40) + 1),
+        )
+        self.assertIn(
+            "hard maximum",
+            rapid_mk._decoded_limit_override_hint((1 << 40) + 1),
+        )
+
+        # 2. Exact-minimum byte ceiling hints in prepare_mongrelkv_injection and extract_rapid_mkkv_page.
+        rng = np.random.default_rng(703)
+        model = self._make_small_llama_model(n_layers=2, n_kv_heads=2, head_dim=32)
+        blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv={
+                lid: (
+                    rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.3,
+                    rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.3,
+                )
+                for lid in (0, 1)
+            },
+            layer_quants={0: KvQuantKind.INT8_G32, 1: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        exact_blob = len(blob)
+        exact_decoded = 2 * 4 * 2 * 32 * 2 * 4  # 2 layers * T * H * D * 2 planes * 4B
+
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            (tp / "cap.mkkv").write_bytes(blob)
+            cache = rapid_mk.MongrelKVPageCache()
+
+            # Blob cap too small -> HTTP 400 prints exact minimum byte count; retrying with it succeeds.
+            with self.assertRaises(HTTPException) as ctx_b:
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="cap.mkkv"),
+                    allowed_dir=tp,
+                    model=model,
+                    model_key="llama-cap",
+                    page_cache=cache,
+                    max_blob_bytes=exact_blob - 1,
+                )
+            self.assertEqual(ctx_b.exception.status_code, 400)
+            m_blob = re.search(r"MONGRELKV_MAX_BLOB_BYTES to at least (\d+)", ctx_b.exception.detail)
+            self.assertIsNotNone(m_blob, ctx_b.exception.detail)
+            min_blob = int(m_blob.group(1))
+            self.assertEqual(min_blob, exact_blob)
+
+            # Decoded cap too small -> HTTP 400 prints exact minimum decoded byte count.
+            with self.assertRaises(HTTPException) as ctx_d:
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="cap.mkkv"),
+                    allowed_dir=tp,
+                    model=model,
+                    model_key="llama-cap",
+                    page_cache=cache,
+                    max_blob_bytes=min_blob,
+                    max_decoded_bytes=exact_decoded - 1,
+                )
+            self.assertEqual(ctx_d.exception.status_code, 400)
+            m_dec = re.search(
+                r"MONGRELKV_MAX_DECODED_BYTES to at least (\d+)", ctx_d.exception.detail
+            )
+            self.assertIsNotNone(m_dec, ctx_d.exception.detail)
+            min_dec = int(m_dec.group(1))
+            self.assertEqual(min_dec, exact_decoded)
+
+            # Retrying with exact printed minimums succeeds end-to-end!
+            prep_ok = rapid_mk.prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="cap.mkkv"),
+                allowed_dir=tp,
+                model=model,
+                model_key="llama-cap",
+                page_cache=cache,
+                max_blob_bytes=min_blob,
+                max_decoded_bytes=min_dec,
+            )
+            pc, _, _, _ = rapid_mk.hydrate_rapid_prompt_cache(
+                model, [1, 2, 3], prep_ok, page_cache=cache
+            )
+
+            # Extraction also enforces max_blob_bytes / max_decoded_bytes.
+            with self.assertRaises(MongrelKVValidationError):
+                rapid_mk.extract_rapid_mkkv_page(
+                    model,
+                    pc,
+                    quant=KvQuantKind.INT8_G32,
+                    last_layer_q8=True,
+                    max_blob_bytes=exact_blob - 1,
+                )
+            with self.assertRaises(MongrelKVValidationError):
+                rapid_mk.extract_rapid_mkkv_page(
+                    model,
+                    pc,
+                    quant=KvQuantKind.INT8_G32,
+                    last_layer_q8=True,
+                    max_decoded_bytes=exact_decoded - 1,
+                )
+            ext_ok = rapid_mk.extract_rapid_mkkv_page(
+                model, pc, quant=KvQuantKind.INT8_G32, last_layer_q8=True,
+                max_blob_bytes=min_blob, max_decoded_bytes=min_dec,
+            )
+            self.assertEqual(len(ext_ok), exact_blob)
+
+    def test_backport_fwht_and_mla_scope9_hydration_extraction_and_validation(self):
+        from fastapi import HTTPException
+        import mlx.nn as nn
+        from mongrelkv import MongrelKVValidationError
+
+        rng = np.random.default_rng(704)
+        # 1. FWHT (layer_quant_id 4 and 5): extraction, hydration, RoPE rebase, and pure-GQA partial overlap.
+        gqa_model = self._make_small_llama_model(n_layers=2, n_kv_heads=2, head_dim=64)
+        src_cache = [KVCache(), KVCache()]
+        for lid in (0, 1):
+            src_cache[lid].update_and_fetch(
+                mx.array(rng.standard_normal((1, 2, 6, 64)).astype(np.float32) * 0.25),
+                mx.array(rng.standard_normal((1, 2, 6, 64)).astype(np.float32) * 0.25),
+            )
+
+        with self.assertRaises(MongrelKVValidationError):
+            rapid_mk.extract_rapid_mkkv_page(
+                gqa_model,
+                src_cache,
+                version=1,
+                quant=KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            for lq in (
+                KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+                KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+            ):
+                blob = rapid_mk.extract_rapid_mkkv_page(
+                    gqa_model,
+                    src_cache,
+                    version=2,
+                    scope="generic_global",
+                    quant=lq,
+                    last_layer_q8=False,
+                )
+                parsed = parse_mkkv(blob, decode_tensors=True)
+                self.assertEqual([lv.quant for lv in parsed.layers], [lq, lq])
+                fname = f"fwht_{lq.value}.mkkv"
+                (tp / fname).write_bytes(blob)
+
+                for pos_off in (0, 3):
+                    prep = rapid_mk.prepare_mongrelkv_injection(
+                        MongrelKVRequestOptions(page=fname, pos_offset=pos_off),
+                        allowed_dir=tp,
+                        model=gqa_model,
+                        model_key="llama-fwht",
+                        page_cache=rapid_mk.MongrelKVPageCache(),
+                    )
+                    self.assertTrue(prep.is_pure_gqa)
+                    pc, rem, cached_tok, hr = rapid_mk.hydrate_rapid_prompt_cache(
+                        gqa_model, [1, 2, 3, 4, 5], prep
+                    )
+                    self.assertEqual(cached_tok, pos_off + 6)
+                    self.assertEqual(rem, [1, 2, 3, 4, 5][pos_off:])
+                    if pos_off == 0:
+                        for lid in (0, 1):
+                            np.testing.assert_allclose(
+                                np.asarray(pc[lid].keys[0, :, :6, :], dtype=np.float32),
+                                np.transpose(parsed.layers[lid].k, (1, 0, 2)),
+                                atol=1e-5,
+                            )
+                            np.testing.assert_allclose(
+                                np.asarray(pc[lid].values[0, :, :6, :], dtype=np.float32),
+                                np.transpose(parsed.layers[lid].v, (1, 0, 2)),
+                                atol=1e-5,
+                            )
+
+                # Pure-GQA partial overlap (existing_offset=2, pos_offset=0) injects remaining 4 tokens.
+                existing_pc = [KVCache(), KVCache()]
+                for lid in (0, 1):
+                    existing_pc[lid].update_and_fetch(
+                        mx.zeros((1, 2, 2, 64), dtype=mx.float32),
+                        mx.zeros((1, 2, 2, 64), dtype=mx.float32),
+                    )
+                prep_ov = rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page=fname, pos_offset=0),
+                    allowed_dir=tp,
+                    model=gqa_model,
+                    model_key="llama-fwht",
+                    page_cache=rapid_mk.MongrelKVPageCache(),
+                )
+                pc_ov, _, cached_ov, hr_ov = rapid_mk.hydrate_rapid_prompt_cache(
+                    gqa_model, [1, 2, 3], prep_ov, prompt_cache=existing_pc
+                )
+                self.assertEqual(cached_ov, 6)
+                self.assertTrue(hr_ov.extra_metadata["partial_overlap"])
+                self.assertEqual(hr_ov.extra_metadata["source_token_start"], 2)
+                for lid in (0, 1):
+                    np.testing.assert_allclose(
+                        np.asarray(pc_ov[lid].values[0, :, 2:6, :], dtype=np.float32),
+                        np.transpose(parsed.layers[lid].v[2:6], (1, 0, 2)),
+                        atol=1e-5,
+                    )
+
+            # 2. Compressed-latent MLA (scope_id=9, layer_quant_id=7 b512 and layer_quant_id=6/INT8).
+            def _make_mla_model(n_layers: int, r: int, p: int):
+                layers = [
+                    SimpleNamespace(
+                        self_attn=SimpleNamespace(
+                            kv_lora_rank=r,
+                            qk_rope_head_dim=p,
+                            embed_q=object(),
+                            unembed_out=object(),
+                            rope=nn.RoPE(p, traditional=True, base=10000.0) if p > 0 else None,
+                        )
+                    )
+                    for _ in range(n_layers)
+                ]
+
+                class _FakeMlaModel:
+                    def __init__(self):
+                        self.layers = layers
+                        self.args = SimpleNamespace(model_type="deepseek_v3", vocab_size=32)
+                        self.embed_tokens = SimpleNamespace(
+                            weight=mx.zeros((32, 8), dtype=mx.float32)
+                        )
+
+                    def make_cache(self):
+                        return [KVCache() for _ in range(n_layers)]
+
+                    def __call__(self, inputs, cache=None):
+                        b, t = inputs.shape
+                        if cache is not None:
+                            c_z = mx.zeros((b, 1, t, r), dtype=mx.float32)
+                            p_z = mx.zeros((b, 1, t, p), dtype=mx.float32)
+                            for c in cache:
+                                c.update_and_fetch(c_z, p_z)
+                        return mx.zeros((b, t, 32), dtype=mx.float32)
+
+                return _FakeMlaModel()
+
+            mla_model = _make_mla_model(n_layers=2, r=512, p=64)
+            caps_mla = rapid_mk.describe_rapid_mongrelkv_capabilities(mla_model)
+            self.assertEqual(caps_mla.arch_family, "deepseek_mla")
+            self.assertTrue(caps_mla.supports_mkkv)
+            self.assertEqual(caps_mla.mla_layers, (0, 1))
+            self.assertEqual(caps_mla.supported_mkkv_scopes, ("generic_mla",))
+
+            mla_src = [KVCache(), KVCache()]
+            for lid in (0, 1):
+                mla_src[lid].update_and_fetch(
+                    mx.array(rng.standard_normal((1, 1, 4, 512)).astype(np.float32) * 0.25),
+                    mx.array(rng.standard_normal((1, 1, 4, 64)).astype(np.float32) * 0.25),
+                )
+
+            # Fail closed on scope/quant mismatches during extraction.
+            with self.assertRaises(MongrelKVCompatibilityError):
+                rapid_mk.extract_rapid_mkkv_page(mla_model, mla_src, scope="generic_global")
+            with self.assertRaises(MongrelKVCompatibilityError):
+                rapid_mk.extract_rapid_mkkv_page(
+                    mla_model,
+                    mla_src,
+                    scope="generic_mla",
+                    quant=KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+                )
+            with self.assertRaises(MongrelKVCompatibilityError):
+                rapid_mk.extract_rapid_mkkv_page(
+                    gqa_model,
+                    src_cache,
+                    scope="generic_global",
+                    quant=KvQuantKind.MLA_INT4_G32_FWHT_B512,
+                )
+
+            mla_blob = rapid_mk.extract_rapid_mkkv_page(
+                mla_model,
+                mla_src,
+                version=2,
+                scope="generic_mla",
+                quant=KvQuantKind.MLA_INT4_G32_FWHT_B512,
+                last_layer_q8=False,
+            )
+            mla_parsed = parse_mkkv(mla_blob, decode_tensors=True)
+            self.assertTrue(mla_parsed.is_mla)
+            self.assertEqual(mla_parsed.scope, "generic_mla")
+            self.assertEqual(mla_parsed.n_kv_heads, 1)
+            self.assertFalse(rapid_mk.is_complete_pure_gqa_mongrelkv(mla_model, mla_parsed))
+            (tp / "mla_b512.mkkv").write_bytes(mla_blob)
+
+            # Hydrate at pos_offset=0 and pos_offset=3 (RoPE rebase touches ONLY k_pe, never c_kv!).
+            prep_mla0 = rapid_mk.prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="mla_b512.mkkv", pos_offset=0),
+                allowed_dir=tp,
+                model=mla_model,
+                model_key="ds-mla",
+                page_cache=rapid_mk.MongrelKVPageCache(),
+            )
+            self.assertFalse(prep_mla0.is_pure_gqa)
+            pc_mla0, _, tok0, _ = rapid_mk.hydrate_rapid_prompt_cache(
+                mla_model, [1, 2, 3, 4], prep_mla0
+            )
+            self.assertEqual(tok0, 4)
+            for lid in (0, 1):
+                self.assertEqual(pc_mla0[lid].offset, 4)
+                c_got = np.asarray(pc_mla0[lid].keys[:, :, :4, :], dtype=np.float32)
+                p_got = np.asarray(pc_mla0[lid].values[:, :, :4, :], dtype=np.float32)
+                self.assertEqual(c_got.shape, (1, 1, 4, 512))
+                self.assertEqual(p_got.shape, (1, 1, 4, 64))
+                np.testing.assert_allclose(
+                    c_got[0, 0], mla_parsed.layers[lid].k[:, 0, :512], atol=1e-5
+                )
+                np.testing.assert_allclose(
+                    p_got[0, 0], mla_parsed.layers[lid].k[:, 0, 512:], atol=1e-5
+                )
+
+            prep_mla3 = rapid_mk.prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="mla_b512.mkkv", pos_offset=3),
+                allowed_dir=tp,
+                model=mla_model,
+                model_key="ds-mla",
+                page_cache=rapid_mk.MongrelKVPageCache(),
+            )
+            pc_mla3, _, tok3, hr3 = rapid_mk.hydrate_rapid_prompt_cache(
+                mla_model, [1, 2, 3, 4, 5], prep_mla3
+            )
+            self.assertEqual(tok3, 7)
+            self.assertEqual(hr3.extra_metadata["delta_pos"], 3)
+            for lid in (0, 1):
+                np.testing.assert_allclose(
+                    np.asarray(pc_mla3[lid].keys[:, :, 3:7, :], dtype=np.float32),
+                    np.asarray(pc_mla0[lid].keys[:, :, :4, :], dtype=np.float32),
+                    atol=1e-5,
+                )
+                self.assertFalse(
+                    np.allclose(
+                        np.asarray(pc_mla3[lid].values[:, :, 3:7, :], dtype=np.float32),
+                        np.asarray(pc_mla0[lid].values[:, :, :4, :], dtype=np.float32),
+                    )
+                )
+
+            # Non-b512 MLA (layer_quant_id=6, 192+64=256) requires explicit manifest split.
+            mla_256_model = _make_mla_model(n_layers=1, r=192, p=64)
+            mla_256_src = [KVCache()]
+            mla_256_src[0].update_and_fetch(
+                mx.array(rng.standard_normal((1, 1, 3, 192)).astype(np.float32) * 0.25),
+                mx.array(rng.standard_normal((1, 1, 3, 64)).astype(np.float32) * 0.25),
+            )
+            mla_256_blob = rapid_mk.extract_rapid_mkkv_page(
+                mla_256_model,
+                mla_256_src,
+                version=2,
+                scope="generic_mla",
+                quant=KvQuantKind.MLA_INT4_G32_FWHT,
+                last_layer_q8=False,
+            )
+            (tp / "mla_256.mkkv").write_bytes(mla_256_blob)
+            # Without manifest -> fail closed!
+            with self.assertRaises(HTTPException) as ctx_noman:
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="mla_256.mkkv"),
+                    allowed_dir=tp,
+                    model=mla_256_model,
+                    model_key="ds-256",
+                    page_cache=rapid_mk.MongrelKVPageCache(),
+                )
+            self.assertEqual(ctx_noman.exception.status_code, 400)
+            self.assertIn("mla_192_64", ctx_noman.exception.detail)
+
+            from mongrelkv import compute_combined_page_checksum
+
+            mla_256_raw = b"mla-256-raw-payload"
+            (tp / "mla_256.raw").write_bytes(mla_256_raw)
+
+            def _mla_manifest(pos_contract: str) -> dict[str, Any]:
+                return {
+                    "memory_id": 1,
+                    "revision_id": 1,
+                    "parent_id": None,
+                    "lineage_id": 1,
+                    "principal_scope": [1, 1],
+                    "policy_generation": 1,
+                    "transaction_generation": 1,
+                    "valid_from_ts": 0,
+                    "valid_to_ts": 0,
+                    "content_hash": compute_sha256_hex(mla_256_raw),
+                    "source_byte_ranges": [[0, len(mla_256_raw)]],
+                    "tokenizer_fingerprint": "0" * 64,
+                    "token_ids": [1, 2, 3],
+                    "byte_token_map": [[0, 0]],
+                    "embedder_fingerprint": "0" * 64,
+                    "representation_kind": "mongrel_kv",
+                    "model_fingerprint": "0" * 64,
+                    "adapter_fingerprint": None,
+                    "layer_set": [0],
+                    "shape": [1, 3, 1],
+                    "dtype": "mixed_v2",
+                    "quantization": "mixed_v2",
+                    "position_contract": pos_contract,
+                    "payload_reference": "mla_256.mkkv",
+                    "checksum": compute_combined_page_checksum(mla_256_raw, mla_256_blob),
+                    "captured_token_origin": 0,
+                    "enable_thinking": False,
+                }
+
+            # Mismatched manifest split -> fail closed!
+            (tp / "mla_256.manifest.json").write_text(
+                json.dumps(_mla_manifest("engine_post_rope:mla_128_128")),
+                encoding="utf-8",
+            )
+            with self.assertRaises(HTTPException):
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="mla_256.mkkv"),
+                    allowed_dir=tp,
+                    model=mla_256_model,
+                    model_key="ds-256",
+                    page_cache=rapid_mk.MongrelKVPageCache(),
+                )
+
+            # Matching manifest split -> succeeds for both pos_offset=0 and pos_offset=2!
+            (tp / "mla_256.manifest.json").write_text(
+                json.dumps(_mla_manifest("engine_post_rope:mla_192_64")),
+                encoding="utf-8",
+            )
+            for off in (0, 2):
+                prep_256 = rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="mla_256.mkkv", pos_offset=off),
+                    allowed_dir=tp,
+                    model=mla_256_model,
+                    model_key="ds-256",
+                    page_cache=rapid_mk.MongrelKVPageCache(),
+                )
+                pc_256, _, tok_256, _ = rapid_mk.hydrate_rapid_prompt_cache(
+                    mla_256_model, [1, 2, 3, 4], prep_256
+                )
+                self.assertEqual(tok_256, off + 3)
+                self.assertEqual(
+                    tuple(pc_256[0].keys[:, :, : pc_256[0].offset, :].shape),
+                    (1, 1, off + 3, 192),
+                )
+                self.assertEqual(
+                    tuple(pc_256[0].values[:, :, : pc_256[0].offset, :].shape),
+                    (1, 1, off + 3, 64),
+                )
+
+            # Cross-architecture fail-closed guards (MLA <-> GQA, partial MLA coverage, hybrid recurrent).
+            with self.assertRaises(HTTPException):
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="mla_b512.mkkv"),
+                    allowed_dir=tp,
+                    model=gqa_model,
+                    model_key="gqa",
+                    page_cache=rapid_mk.MongrelKVPageCache(),
+                )
+            with self.assertRaises(HTTPException):
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="fwht_4.mkkv"),
+                    allowed_dir=tp,
+                    model=mla_model,
+                    model_key="ds-mla",
+                    page_cache=rapid_mk.MongrelKVPageCache(),
+                )
+            # Partial MLA layer coverage (1-layer page on 2-layer MLA model) fails closed.
+            mla_partial_blob = encode_mkkv_v2(
+                scope="generic_mla",
+                n_tokens=2,
+                layers_kv={0: (rng.standard_normal((2, 1, 576)).astype(np.float32) * 0.2, None)},
+                layer_quants={0: KvQuantKind.MLA_INT4_G32_FWHT_B512},
+                n_kv_heads=1,
+            )
+            (tp / "mla_partial.mkkv").write_bytes(mla_partial_blob)
+            with self.assertRaises(HTTPException):
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="mla_partial.mkkv"),
+                    allowed_dir=tp,
+                    model=mla_model,
+                    model_key="ds-mla",
+                    page_cache=rapid_mk.MongrelKVPageCache(),
+                )
+            # Stateless MKKV rejected on hybrid recurrent model.
+            hybrid_model = SimpleNamespace(
+                layers=[
+                    SimpleNamespace(layer_type="linear_attention", linear_attn=object()),
+                    gqa_model.layers[0],
+                ],
+                args=SimpleNamespace(model_type="qwen4_exp"),
+            )
+            with self.assertRaises(HTTPException):
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="fwht_4.mkkv"),
+                    allowed_dir=tp,
+                    model=hybrid_model,
+                    model_key="qwen4",
+                    page_cache=rapid_mk.MongrelKVPageCache(),
+                )
+
+    def test_backport_review_r1_fixes_contracts_compat_guards_env_limits_and_bos_counting(self):
+        from unittest import mock
+        from fastapi import HTTPException
+        import mlx.nn as nn
+        from mongrelkv import (
+            MongrelKVValidationError,
+            compute_combined_page_checksum,
+        )
+
+        # 1. Very long numeric env string (> 4300 digits) raises MongrelKVValidationError / HTTP 400 (never raw ValueError).
+        huge_digits = "9" * 5000
+        with mock.patch.dict(os.environ, {"MONGRELKV_MAX_BLOB_BYTES": huge_digits}):
+            with self.assertRaises(MongrelKVValidationError):
+                rapid_mk.resolve_max_blob_bytes()
+        with mock.patch.dict(os.environ, {"MONGRELKV_MAX_DECODED_BYTES": huge_digits}):
+            with self.assertRaises(MongrelKVValidationError):
+                rapid_mk.resolve_max_decoded_bytes()
+
+        # 2. strict_disk_reverify=True fails closed on a legacy/incompatible cache lacking that kwarg.
+        class _LegacyCacheNoStrict:
+            def __init__(self, immutable_page_cache=False, hydrated_cache_max_entries=16, hydrated_cache_max_bytes=1024):
+                self.immutable_page_cache = immutable_page_cache
+
+            def load_verified_summary(self, path, *, tenant_id="", allowed_dir=None, **kw):
+                raise AssertionError("must not be called when strict_disk_reverify is unsupported")
+
+        # Non-varkw load_verified_summary lacking strict_disk_reverify / max_blob_bytes / max_decoded_bytes:
+        class _LegacyStrictRejectCache:
+            def load_verified_summary(
+                self,
+                path,
+                *,
+                tenant_id="",
+                allowed_dir=None,
+                expected_crc32=None,
+                expected_sha256=None,
+                expected_system_prompt_sha256=None,
+                expected_base_fingerprint=None,
+                expected_tokenizer_fingerprint=None,
+                expected_adapter_fingerprint=None,
+                hmac_key=None,
+                strict_bolt_geometry=False,
+                current_unix_ts=None,
+            ):
+                raise AssertionError("must fail closed before calling legacy cache")
+
+        small_model = self._make_small_llama_model(n_layers=1, n_kv_heads=2, head_dim=32)
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            rng = np.random.default_rng(709)
+            b1 = encode_mkkv_v2(
+                scope="generic_global",
+                n_tokens=2,
+                layers_kv={
+                    0: (
+                        rng.standard_normal((2, 2, 32)).astype(np.float32) * 0.2,
+                        rng.standard_normal((2, 2, 32)).astype(np.float32) * 0.2,
+                    )
+                },
+                layer_quants={0: KvQuantKind.INT8_G32},
+                n_kv_heads=2,
+            )
+            (tp / "p.mkkv").write_bytes(b1)
+
+            with self.assertRaises(HTTPException) as ctx_s:
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="p.mkkv"),
+                    allowed_dir=tp,
+                    model=small_model,
+                    model_key="m",
+                    page_cache=_LegacyStrictRejectCache(),
+                    strict_disk_reverify=True,
+                )
+            self.assertEqual(ctx_s.exception.status_code, 400)
+            self.assertIn("strict_disk_reverify", ctx_s.exception.detail)
+
+            # Explicit max_blob_bytes / max_decoded_bytes also fail closed on legacy cache/loader!
+            with self.assertRaises(HTTPException) as ctx_b:
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="p.mkkv"),
+                    allowed_dir=tp,
+                    model=small_model,
+                    model_key="m",
+                    page_cache=_LegacyStrictRejectCache(),
+                    max_blob_bytes=4096,
+                )
+            self.assertEqual(ctx_b.exception.status_code, 400)
+            self.assertIn("max_blob_bytes", ctx_b.exception.detail)
+
+            with self.assertRaises(HTTPException) as ctx_d:
+                rapid_mk.prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="p.mkkv"),
+                    allowed_dir=tp,
+                    model=small_model,
+                    model_key="m",
+                    page_cache=_LegacyStrictRejectCache(),
+                    max_decoded_bytes=4096,
+                )
+            self.assertEqual(ctx_d.exception.status_code, 400)
+            self.assertIn("max_decoded_bytes", ctx_d.exception.detail)
+
+            with mock.patch.object(rapid_mk, "MongrelKVPageCache", _LegacyCacheNoStrict):
+                with self.assertRaises(MongrelKVCompatibilityError):
+                    rapid_mk.configure_default_mongrelkv_page_cache(strict_disk_reverify=True)
+
+            # 3. Extraction enforces caps BEFORE calling a legacy encoder lacking cap kwargs!
+            c_small = [KVCache()]
+            c_small[0].update_and_fetch(
+                mx.zeros((1, 2, 2, 32), dtype=mx.float32),
+                mx.zeros((1, 2, 2, 32), dtype=mx.float32),
+            )
+
+            def _legacy_encode_v2(*, scope, n_tokens, layers_kv, layer_quants, n_kv_heads, strict_bolt_geometry=False):
+                return encode_mkkv_v2(
+                    scope=scope,
+                    n_tokens=n_tokens,
+                    layers_kv=layers_kv,
+                    layer_quants=layer_quants,
+                    n_kv_heads=n_kv_heads,
+                    strict_bolt_geometry=strict_bolt_geometry,
+                )
+
+            with mock.patch.object(rapid_mk, "encode_mkkv_v2", _legacy_encode_v2):
+                with self.assertRaises(MongrelKVValidationError):
+                    rapid_mk.extract_rapid_mkkv_page(
+                        small_model, c_small, quant=KvQuantKind.INT8_G32, max_blob_bytes=len(b1) - 1
+                    )
+                with self.assertRaises(MongrelKVValidationError):
+                    rapid_mk.extract_rapid_mkkv_page(
+                        small_model, c_small, quant=KvQuantKind.INT8_G32, max_decoded_bytes=16
+                    )
+
+            # 4. MLA strict post-RoPE position_contract (incl. B512 contradictory contract) & MLA layer_type override!
+            mla_attn = SimpleNamespace(
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                embed_q=object(),
+                unembed_out=object(),
+                rope=nn.RoPE(64, traditional=True, base=10000.0),
+            )
+            mla_labeled_model = SimpleNamespace(
+                layers=[
+                    SimpleNamespace(
+                        layer_type="full_attention", block_type="*", self_attn=mla_attn
+                    )
+                ],
+                args=SimpleNamespace(model_type="deepseek_v3"),
+                make_cache=lambda: [KVCache()],
+            )
+            caps_lbl = rapid_mk.describe_rapid_mongrelkv_capabilities(mla_labeled_model)
+            self.assertEqual(caps_lbl.arch_family, "deepseek_mla")
+            self.assertEqual(caps_lbl.mla_layers, (0,))
+
+            k_mla = rng.standard_normal((2, 1, 576)).astype(np.float32) * 0.2
+            b512_blob = encode_mkkv_v2(
+                scope="generic_mla",
+                n_tokens=2,
+                layers_kv={0: (k_mla, None)},
+                layer_quants={0: KvQuantKind.MLA_INT4_G32_FWHT_B512},
+                n_kv_heads=1,
+            )
+            b512_raw = b"b512-raw"
+            (tp / "b512_bad.mkkv").write_bytes(b512_blob)
+            (tp / "b512_bad.raw").write_bytes(b512_raw)
+            for bad_pc in ("engine_pre_rope", "engine_pre_rope:mla_512_64", "mla_512_64", "cascade_nope_v1"):
+                (tp / "b512_bad.manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "memory_id": 1,
+                            "revision_id": 1,
+                            "parent_id": None,
+                            "lineage_id": 1,
+                            "principal_scope": [1, 1],
+                            "policy_generation": 1,
+                            "transaction_generation": 1,
+                            "valid_from_ts": 0,
+                            "valid_to_ts": 0,
+                            "content_hash": compute_sha256_hex(b512_raw),
+                            "source_byte_ranges": [[0, len(b512_raw)]],
+                            "tokenizer_fingerprint": "0" * 64,
+                            "token_ids": [1, 2],
+                            "byte_token_map": [[0, 0]],
+                            "embedder_fingerprint": "0" * 64,
+                            "representation_kind": "mongrel_kv",
+                            "model_fingerprint": "0" * 64,
+                            "adapter_fingerprint": None,
+                            "layer_set": [0],
+                            "shape": [1, 2, 1],
+                            "dtype": "mixed_v2",
+                            "quantization": "mixed_v2",
+                            "position_contract": bad_pc,
+                            "payload_reference": "b512_bad.mkkv",
+                            "checksum": compute_combined_page_checksum(b512_raw, b512_blob),
+                            "enable_thinking": False,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(HTTPException) as ctx_pc:
+                    rapid_mk.prepare_mongrelkv_injection(
+                        MongrelKVRequestOptions(page="b512_bad.mkkv"),
+                        allowed_dir=tp,
+                        model=mla_labeled_model,
+                        model_key="ds-lbl",
+                        page_cache=rapid_mk.MongrelKVPageCache(),
+                    )
+                self.assertEqual(ctx_pc.exception.status_code, 400)
+
+            # 5. BOS-aware prompt token counting does NOT double-count leading BOS on rendered VLM prompts.
+            from rapid_mlx.service.helpers import count_prompt_tokens
+
+            class _BosSensitiveTokenizer:
+                bos_token = "<bos>"
+                bos_token_id = 2
+
+                def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+                    toks = [10, 11, 12]
+                    if add_special_tokens:
+                        return [2] + toks
+                    return toks
+
+            bos_eng = SimpleNamespace(tokenizer=_BosSensitiveTokenizer())
+            # Prompt already starts with <bos> -> count_prompt_tokens passes add_special_tokens=False (3, not 4!).
+            self.assertEqual(count_prompt_tokens(bos_eng, "<bos>hello world"), 3)
+
+            # 6. R2 P1: Mixed [MLA, GQA] and [MLA, other] models fail closed on generic_mla validation!
+            mixed_mla_gqa = SimpleNamespace(
+                layers=[
+                    SimpleNamespace(self_attn=mla_attn),
+                    SimpleNamespace(
+                        layer_type="full_attention",
+                        self_attn=SimpleNamespace(n_kv_heads=2, head_dim=64, is_sliding=False),
+                    ),
+                ],
+                args=SimpleNamespace(model_type="mixed_mla_gqa"),
+            )
+            mixed_mla_other = SimpleNamespace(
+                layers=[
+                    SimpleNamespace(self_attn=mla_attn),
+                    SimpleNamespace(self_attn=None),
+                ],
+                args=SimpleNamespace(model_type="mixed_mla_other"),
+            )
+            self.assertEqual(
+                rapid_mk.describe_rapid_mongrelkv_capabilities(mixed_mla_gqa).arch_family,
+                "unsupported",
+            )
+            self.assertEqual(
+                rapid_mk.describe_rapid_mongrelkv_capabilities(mixed_mla_other).arch_family,
+                "unsupported",
+            )
+            b512_page = parse_mkkv(b512_blob)
+            with self.assertRaises(MongrelKVCompatibilityError):
+                rapid_mk.validate_rapid_mongrelkv_compatibility(mixed_mla_gqa, b512_page)
+            with self.assertRaises(MongrelKVCompatibilityError):
+                rapid_mk.validate_rapid_mongrelkv_compatibility(mixed_mla_other, b512_page)
+
+            # 7. R2 P2: DiffusionEngine rejects flat MongrelKV aliases in both stream_chat and stream_generate!
+            import asyncio
+            from rapid_mlx.runtime.diffusion_lane import DiffusionEngine
+
+            diff_eng = DiffusionEngine.__new__(DiffusionEngine)
+            diff_eng._diffusion_family = "llada"
+            for alias_kw in (
+                {"mongrel_kv_page": "doc.mkkv"},
+                {"mongrel_kv_pos_offset": 4},
+                {"mongrel_kv_pages": ["doc.mkkv"]},
+            ):
+                async def _chat_alias(kw=alias_kw):
+                    async for _ in diff_eng.stream_chat(
+                        [{"role": "user", "content": "hi"}], **kw
+                    ):
+                        pass
+
+                async def _gen_alias(kw=alias_kw):
+                    async for _ in diff_eng.stream_generate("hi", **kw):
+                        pass
+
+                with self.assertRaisesRegex(ValueError, "diffusion"):
+                    asyncio.run(_chat_alias())
+                with self.assertRaisesRegex(ValueError, "diffusion"):
+                    asyncio.run(_gen_alias())
 
 
 if __name__ == "__main__":

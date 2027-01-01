@@ -6126,9 +6126,16 @@ async def _create_chat_completion_impl(
                     "decoding or omit response_format"
                 ),
             )
-        _mk_prompt_tokens: int | None = None
-        if not engine.is_mllm and hasattr(engine, "tokenizer") and hasattr(engine, "build_prompt"):
+        _mk_prompt_tokens: int | None = _line1_prompt_tokens
+        if (
+            _mk_prompt_tokens is None
+            and not has_media
+            and hasattr(engine, "tokenizer")
+            and hasattr(engine, "build_prompt")
+        ):
             try:
+                from ..service.helpers import count_prompt_tokens
+
                 _mk_rendered = _build_prompt_with_thinking_compat(
                     engine.build_prompt,
                     messages,
@@ -6137,10 +6144,10 @@ async def _create_chat_completion_impl(
                     chat_template_kwargs=chat_kwargs.get("chat_template_kwargs"),
                     **prompt_options,
                 )
-                if isinstance(_mk_rendered, list):
-                    _mk_prompt_tokens = len(_mk_rendered)
-                elif isinstance(_mk_rendered, str):
-                    _mk_prompt_tokens = len(engine.tokenizer.encode(_mk_rendered))
+                _mk_counted = count_prompt_tokens(
+                    engine, _mk_rendered, prompt_tokens=request_prompt_tokens
+                )
+                _mk_prompt_tokens = _mk_counted if _mk_counted > 0 else None
             except Exception:
                 _mk_prompt_tokens = None
         chat_kwargs.update(

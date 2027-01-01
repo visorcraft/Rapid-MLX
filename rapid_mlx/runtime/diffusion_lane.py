@@ -1023,6 +1023,18 @@ class DiffusionEngine(BaseEngine):
         request_admitted_event: asyncio.Event | None = None,
         **kwargs,
     ) -> AsyncIterator[GenerationOutput]:
+        if any(
+            kwargs.get(k) is not None
+            for k in (
+                "mongrel_kv",
+                "mongrel_kv_page",
+                "mongrel_kv_pages",
+                "mongrel_kv_pos_offset",
+            )
+        ):
+            raise ValueError(
+                "MongrelKV injection is not supported with diffusion models."
+            )
         self._ensure_loaded()
         # ``tools`` is silently dropped in ``build_prompt`` with a
         # warning log — see the matching block there for the rationale.
@@ -1457,6 +1469,18 @@ class DiffusionEngine(BaseEngine):
         stop: str | list[str] | None = None,
         **kwargs,
     ) -> AsyncIterator[GenerationOutput]:
+        if any(
+            kwargs.get(k) is not None
+            for k in (
+                "mongrel_kv",
+                "mongrel_kv_page",
+                "mongrel_kv_pages",
+                "mongrel_kv_pos_offset",
+            )
+        ):
+            raise ValueError(
+                "MongrelKV injection is not supported with diffusion models."
+            )
         # /v1/completions sends RAW prompts — applying the chat
         # template here would prepend ``<start_of_turn>user`` etc.
         # and the client asking to continue "Once upon" would get a
