@@ -79,6 +79,7 @@ def permission_presentation(event):
         "terminal": ("Run this command?", "bash"),
         "write_file": ("Apply this file edit?", "diff"),
         "patch": ("Apply this file edit?", "diff"),
+        "web_fetch": ("Open this web page?", "text"),
     }.get(name, ("Allow this action?", "text"))
     return {**event, "title": title, "preview_language": language}
 
@@ -178,8 +179,14 @@ def result_presentation(name, result, *, outcome="success", preview="", sources=
         else:
             summary = "Helper completed"
     elif name == "read_attachment":
-        count = len(result.splitlines())
-        summary = f"{count} line{'s' if count != 1 else ''}"
+        found = data if isinstance(data, dict) and "total_chars" in data else {}
+        if isinstance(found.get("outline"), list):
+            count, noun = len(found["outline"]), "section"
+        elif isinstance(found.get("passages"), list):
+            count, noun = len(found["passages"]), "passage"
+        else:
+            count, noun = len(result.splitlines()), "line"
+        summary = f"{count} {noun}{'s' if count != 1 else ''}"
     elif isinstance(data, dict):
         summary = data.get("summary") or "Completed"
     elif data is not None:
@@ -218,6 +225,10 @@ class ToolPresentation:
                     args["path"] = match[1]
             elif operation and event["name"] == "terminal":
                 args["command"] = operation.get("summary", "")
+            elif operation and event["name"] == "web_fetch":
+                # The address is what the person is asked about.
+                args["url"] = operation.get("preview", "")
+                event = {**event, "args": args}
             labels = tool_label(event["name"], args, self.workspace)
             self.calls[call_id] = {
                 "name": event["name"],

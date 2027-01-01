@@ -132,7 +132,7 @@ struct OwnerChatSessionTests {
         let projection = try #require(await session.snapshot().projection)
         let row = ownerProjectionMessages(projection, assistantID: UUID(), createdAt: Date())[0]
         #expect(row.status == .failed)
-        #expect(row.errorMessage?.contains("Interrupted") == true)
+        #expect(row.errorMessage?.contains("interrupted") == true)
     }
     @Test func stalePermission() async throws {
         let client = try await fake([frame(#"{"type":"permission.request","op_id":"op","revision":1,"tool":"write_file","summary":"Edit","preview":"x","risk":"file","reason":"Approval","options":["once","deny"],"expires_at":2000000000}"#, 1)])
@@ -167,7 +167,7 @@ struct OwnerChatSessionTests {
         try await wait(session) { $0.projection?.pendingPermission != nil }
         let projection = try #require(await session.snapshot().projection)
         let approval = try #require(ownerProjectionApprovals(projection, unavailable: [])["call"])
-        #expect(approval.title == "Update config")
+        #expect(approval.title == String(localized: "Make this file change?"))
         #expect(approval.summary == "Change the setting")
         #expect(approval.preview == "+enabled = true")
         let rows = ownerProjectionMessages(projection, assistantID: UUID(), createdAt: Date())

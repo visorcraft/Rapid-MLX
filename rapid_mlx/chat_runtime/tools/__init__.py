@@ -5,13 +5,22 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from functools import wraps
-from typing import Any, Literal
+from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
 from pydantic_ai import RunContext
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai.toolsets import (
+    AbstractToolset,
+    CombinedToolset,
+    DynamicToolset,
+    FunctionToolset,
+)
 
-from ..file_worker import serialized_read
-from .web import WebTools
+from .. import documents
+from ..file_worker import run_worker, serialized_read
+from .action_policy import Policy
+from .arguments import KnownArgumentsToolset
+from .web import WebTools, _safe_url
 
 
 @dataclass(frozen=True)
@@ -38,6 +47,7 @@ class TurnDeps:
     actions: Any = None
     action_tools: bool = True
     approvals_always: bool = False
+    user_instructions: str = ""
     web: WebTools | None = None
     sources: dict[str, dict] = field(default_factory=dict)
     context_budget: int = 16384
@@ -46,6 +56,9 @@ class TurnDeps:
     context_state: dict = field(default_factory=dict)
     context_compacted: bool = False
     web_calls: int = 0
+    web_failures: int = 0
+    # Only the web lookups ran out: an answer written from them is complete.
+    web_lookups_spent: bool = False
     web_bytes: int = 0
     # Lifetime totals are independent of the remaining model-context estimate.
     result_bytes: int = 0
@@ -55,6 +68,11 @@ class TurnDeps:
     delegation: Any = None
     subagent_id: str = ""
     allowed_tools: frozenset[str] | None = None
+    # Turned off by the person in Settings.
+    disabled_tools: frozenset[str] = frozenset()
+    connectors: dict[str, Any] = field(default_factory=dict)
+    connector_client: Any = None
+    ask_before_fetch: bool = False
     usage_limits: Any = None
     run_usage: Any = None
     snapshot: Any = None
@@ -84,7 +102,7 @@ def bounded_result(function, *, debit_context=False):
     """Bound model-facing returns; original events and action receipts stay durable."""
 
     @wraps(function)
-    async def bounded(ctx, *args, **kwargs):
+    async def bounded(ctx, /, *args, **kwargs):
         if ctx.deps.subagent_id:
             ctx = replace(ctx, tool_call_id=ctx.deps.call_id(ctx.tool_call_id or ""))
         result = await function(ctx, *args, **kwargs)
@@ -129,15 +147,21 @@ def error_result(code, message):
 
 async def _web_call(ctx, name, args) -> str:
     call_id = ctx.tool_call_id or ""
+    await ctx.deps.emit(
+        {"type": "tool.started", "call_id": call_id, "name": name, "args": args}
+    )
+    result, outcome = await _web_result(ctx, name, args)
+    return await emit_result(ctx.deps, call_id, result, outcome)
+
+
+async def _web_result(ctx, name, args, **options) -> tuple[str, str]:
+    call_id = ctx.tool_call_id or ""
     pending_sources = []
     # Reserve before awaiting: parallel calls share the same per-turn limit.
     permitted = (
         ctx.deps.web_calls < 4 and ctx.deps.web_bytes < ctx.deps.result_byte_limit
     )
     ctx.deps.web_calls += 1
-    await ctx.deps.emit(
-        {"type": "tool.started", "call_id": call_id, "name": name, "args": args}
-    )
     if not permitted:
         result = error_result(
             "tool_budget",
@@ -151,10 +175,15 @@ async def _web_call(ctx, name, args) -> str:
         method = {"weather": "weather", "web_search": "search", "web_fetch": "fetch"}[
             name
         ]
-        response = await getattr(ctx.deps.web, method)(**args)
+        response = await getattr(ctx.deps.web, method)(**args, **options)
         outcome = "error" if response.error else "success"
         if response.error:
             result = error_result(response.error.code, response.error.message)
+            # A page that refuses or moves must not end the turn without an
+            # answer, so the first few failures do not use up the allowance.
+            if ctx.deps.web_failures < 3:
+                ctx.deps.web_failures += 1
+                ctx.deps.web_calls -= 1
         elif name == "web_fetch" and response.sources:
             hit = response.sources[0]
             source = ctx.deps.sources.get(hit.url) or {
@@ -256,7 +285,7 @@ async def _web_call(ctx, name, args) -> str:
     ctx.deps.sources.update({source["url"]: source for source in pending_sources})
     for source in pending_sources:
         await ctx.deps.emit(source)
-    return await emit_result(ctx.deps, call_id, result, outcome)
+    return result, outcome
 
 
 async def weather(
@@ -288,7 +317,26 @@ async def web_search(ctx: RunContext[TurnDeps], query: str) -> str:
 
 async def web_fetch(ctx: RunContext[TurnDeps], url: str) -> str:
     """Read a public URL: main text, tables and top links. For story summaries follow the article link from the index and read it before answering."""
+    # An address nobody could open fails without troubling the person.
+    if ctx.deps.ask_before_fetch and _safe_url(url):
+        return cast(str, await ctx.deps.actions.call(ctx, "web_fetch", {"url": url}))
     return await _web_call(ctx, "web_fetch", {"url": url})
+
+
+class PageVisit:
+    """Opening a page the model chose, once the person has seen its address."""
+
+    policy = Policy(True, "web", "The model chose this address.", False)
+
+    @staticmethod
+    def describe(args):
+        return urlsplit(args["url"]).hostname or "", args["url"]
+
+    @staticmethod
+    async def run(ctx, args):
+        # Another site is another question, so a redirect there is not followed.
+        result, outcome = await _web_result(ctx, "web_fetch", args, same_site=True)
+        return {"ok": outcome == "success", "text": result}
 
 
 @serialized_read
@@ -297,39 +345,66 @@ async def read_attachment(
     attachment_id: str,
     offset: int = 0,
     limit: int = 16384,
+    outline: bool = False,
+    grep: str = "",
 ) -> str:
-    """Read attached UTF-8 text by ID; character offset and limit (max 16384). Only conversation attachment IDs are allowed."""
+    """Read attached UTF-8 text by ID; character offset and limit (max 16384). outline=true lists the section headings with their offsets; grep returns the passages that match a case-insensitive regular expression. Only conversation attachment IDs are allowed."""
     call_id = ctx.tool_call_id or ""
+    grep = grep.strip()
+    # A section read from the map often still asks for the map; the place wins.
+    outline = outline and not offset
+    limit = min(limit, 16384)
+    args: dict[str, Any] = {"attachment_id": attachment_id}
+    if grep:
+        args["grep"] = grep
+    elif outline:
+        args["outline"] = True
+    else:
+        args.update(offset=offset, limit=limit)
     await ctx.deps.emit(
         {
             "type": "tool.started",
             "call_id": call_id,
             "name": "read_attachment",
-            "args": {
-                "attachment_id": attachment_id,
-                "offset": offset,
-                "limit": limit,
-            },
+            "args": args,
         }
     )
-    outcome = "success"
+    outcome = "error"
     if attachment_id not in ctx.deps.attachment_ids:
         result = "Attachment is not authorized on this branch."
-        outcome = "error"
-    elif offset < 0 or not 1 <= limit <= 16384:
+    elif offset < 0 or limit < 1:
         result = "Use a nonnegative offset and a limit from 1 to 16384 characters."
-        outcome = "error"
+    elif len(grep) > documents.MAX_PATTERN:
+        result = "The grep pattern is too long. Search for a distinctive phrase."
     else:
-        result = await ctx.deps.store.read_attachment(
-            ctx.deps.conversation_id, attachment_id, offset=offset, limit=limit
+        text = await ctx.deps.store.attachment_text(
+            ctx.deps.conversation_id, attachment_id
         )
         available = max(0, ctx.deps.read_budget_bytes - 256)
-        encoded = result.encode("utf-8")
-        if len(encoded) > available:
-            result = encoded[:available].decode("utf-8", errors="ignore")
-            result += (
-                f"\n[Context limit: read through character {offset + len(result)}.]"
+        if grep or outline:
+            found = await run_worker(
+                "rapid_mlx.chat_runtime.documents",
+                text.encode("utf-8"),
+                arguments=(str(min(available, 16384)), grep),
+                timeout=documents.SEARCH_SECONDS,
             )
+            outcome = "error" if "error" in found else "success"
+            result = json.dumps(found, ensure_ascii=False)
+        else:
+            outcome = "success"
+            result = text[offset : offset + limit]
+            encoded = result.encode("utf-8")
+            if len(encoded) > available:
+                result = encoded[:available].decode("utf-8", errors="ignore")
+                result += (
+                    f"\n[Context limit: read through character {offset + len(result)}.]"
+                )
+            elif offset + len(result) < len(text):
+                end = offset + len(result)
+                result += (
+                    f"\n[Characters {offset} to {end} of {len(text)}. "
+                    f"Read on with offset={end}.]"
+                )
         ctx.deps.read_budget_bytes = max(
             0, ctx.deps.read_budget_bytes - len(result.encode("utf-8")) - 256
         )
@@ -367,14 +442,29 @@ def toolset() -> AbstractToolset[TurnDeps]:
             sequential=spec.risk in {"file", "execution"},
         )
 
-    return inventory.filtered(lambda ctx, tool: tool.name in available_tools(ctx.deps))
+    from .connectors import connector_tools
+
+    return CombinedToolset(
+        [
+            KnownArgumentsToolset(
+                inventory,
+                frozenset(spec.name for spec in REGISTRY if spec.risk == "read"),
+            ).filtered(lambda ctx, tool: tool.name in available_tools(ctx.deps)),
+            DynamicToolset(
+                lambda ctx: FunctionToolset(connector_tools(ctx.deps)),
+                per_run_step=False,
+            ),
+        ]
+    )
 
 
 def available_tools(deps):
     """One capability filter for the parent and its strict child subsets."""
-    names = set()
+    names = set(deps.connectors)
     for spec in REGISTRY:
         name = spec.name
+        if name in deps.disabled_tools:
+            continue
         if deps.allowed_tools is not None and name not in deps.allowed_tools:
             continue
         if name == "delegate_task":

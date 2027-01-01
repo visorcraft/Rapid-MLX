@@ -682,6 +682,8 @@ struct ChatView: View {
                         toolResults: toolResults,
                         ownerApprovals: viewModel.ownerApprovals,
                         onOwnerApproval: { viewModel.resolveOwnerPermission(opID: $0, allow: $1) },
+                        standingApproval: viewModel.standingApproval,
+                        onAlwaysAllow: viewModel.alwaysAllowOwnerTool,
                         onFolderSource: { try await viewModel.folderSourcePreview($0) },
                         assistantHasContent: message.role == .assistant
                             ? !message.content.isEmpty
@@ -725,7 +727,7 @@ struct ChatView: View {
                         // actually pressed gave no feedback whatsoever. It now
                         // dims and carries the Send tooltip's sentence, which
                         // is the pattern ``sendOrStopButton`` already uses.
-                        retryEnabled: turnsAllowed && !viewModel.isOwnerBackedChat,
+                        retryEnabled: turnsAllowed,
                         retryTooltip: viewModel.isCloudChat ? String(localized: "Retry response") : readiness.sendTooltip,
                         isCloudAnswer: viewModel.isCloudChat,
                         // Switching branches replays no turn, so unlike Edit
@@ -740,7 +742,7 @@ struct ChatView: View {
                         isBeingRead: speaker.messageID == message.id,
                         onReadAloud: {
                             // Or the microphone would write the reply into the draft.
-                            voice.finish()
+                            if voice.phase != .finishing { voice.finish() }
                             speaker.toggle(message.id, text: $0)
                         },
                         // Deleting removes content the model already produced,
@@ -981,6 +983,7 @@ struct ChatView: View {
             // which readiness has no opinion about.
             if viewModel.cloudMessageIsUnanswered {
                 CloudNoticeCard(
+                    model: viewModel.cloudModelName,
                     problem: viewModel.cloudProblem, creditWhenStopped: viewModel.cloudCreditWhenStopped, account: cloud,
                     onRetry: { viewModel.answerCloudMessageAgain() },
                     onUseThisMac: { viewModel.continueOnThisMac() }
@@ -1113,7 +1116,7 @@ struct ChatView: View {
                         ? String(localized: "Speak now…") : loadStatus?.phase == .stopped
                         ? String(localized: "Resume the download to chat…")
                         : viewModel.isCloudChat
-                        ? String(localized: "Message \(CloudModel.standardName)…") : readiness.composerPlaceholder,
+                        ? String(localized: "Message \(viewModel.cloudModelName)…") : readiness.composerPlaceholder,
                     onSubmit: send,
                     onCancel: {
                         endVoiceConversation()
@@ -1187,7 +1190,10 @@ struct ChatView: View {
         if viewModel.isCloudChat {
             HStack(spacing: RapidTheme.Space.sm) {
                 Spacer(minLength: 0)
-                CloudModelMenu { viewModel.continueOnThisMac() }
+                CloudModelMenu(
+                    models: viewModel.cloudModels, selectedID: viewModel.cloudModelID,
+                    name: viewModel.cloudModelName, onSelect: viewModel.changeCloudModel
+                ) { viewModel.continueOnThisMac() }
                 sendOrStopButton.fixedSize()
             }
         } else {
@@ -1326,7 +1332,8 @@ struct ChatView: View {
                 quickstart: quickstart,
                 composerStyle: true,
                 onUserSelection: onUserModelSelection,
-                onCloudSelection: offersCloud ? { viewModel.continueInCloud() } : nil
+                cloudModels: offersCloud ? viewModel.cloudModels : [],
+                onCloudSelection: { viewModel.continueInCloud(model: $0) }
             )
             // Require the live residency snapshot, not merely a ready process:
             // legacy engines and the brief pre-refresh window can expose a
@@ -2218,6 +2225,8 @@ private struct MessageRow: View {
     var toolResults: [String: ChatMessage] = [:]
     var ownerApprovals: [String: ChatViewModel.OwnerApproval] = [:]
     var onOwnerApproval: (String, Bool) -> Void = { _, _ in }
+    var standingApproval: (ChatViewModel.OwnerApproval) -> ChatViewModel.StandingApproval? = { _ in nil }
+    var onAlwaysAllow: (ChatViewModel.OwnerApproval) -> Void = { _ in }
     var onFolderSource: (ChatWireSource) async throws -> FolderSourcePreview = { _ in throw ChatTurnClientError.invalidResponse }
     @State private var sourcePresented = false
     @State private var sourcePreview: FolderSourcePreview?
@@ -2308,7 +2317,7 @@ private struct MessageRow: View {
             .task {
                 guard let source = message.ownerSource else { return }
                 do { sourcePreview = try await onFolderSource(source) }
-                catch { sourceError = String(localized: "Could not open this saved passage. Reconnect to the chat owner and try again.") }
+                catch { sourceError = String(localized: "Could not open this saved passage. Try again.") }
             }
         }
     }
@@ -2577,7 +2586,8 @@ private struct MessageRow: View {
             if let calls = message.toolCalls, !calls.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(calls) { call in
-                        ToolCallChip(call: call, result: toolResults[call.id], approval: ownerApprovals[call.id], onApproval: onOwnerApproval)
+                        ToolCallChip(call: call, result: toolResults[call.id], approval: ownerApprovals[call.id], onApproval: onOwnerApproval,
+                                     standing: ownerApprovals[call.id].flatMap(standingApproval), onAlwaysAllow: onAlwaysAllow)
                     }
                 }
             }
@@ -2966,7 +2976,14 @@ private struct MessageRow: View {
 
     private var systemNote: some View {
         Group {
-            if let source = message.ownerSource {
+            if let source = message.ownerSource, let url = source.url.flatMap(URL.init(string:)) {
+                Link(destination: url) {
+                    Label("[\(source.sourceID)] \(source.title)", systemImage: "link")
+                        .lineLimit(2).multilineTextAlignment(.leading)
+                }
+                .help(url.absoluteString)
+                .accessibilityIdentifier("Chat.WebSource.\(source.sourceID)")
+            } else if let source = message.ownerSource {
                 Button {
                     sourcePreview = nil; sourceError = nil; sourcePresented = true
                 } label: {
@@ -3000,6 +3017,8 @@ private struct ToolCallChip: View {
     let result: ChatMessage?
     var approval: ChatViewModel.OwnerApproval? = nil
     var onApproval: (String, Bool) -> Void = { _, _ in }
+    var standing: ChatViewModel.StandingApproval? = nil
+    var onAlwaysAllow: (ChatViewModel.OwnerApproval) -> Void = { _ in }
 
     /// Deep-link channel into Settings. Optional so the chip still renders in
     /// any host that hasn't injected the router (previews, snapshot harness) —
@@ -3192,6 +3211,10 @@ private struct ToolCallChip: View {
                     Button("Allow") { onApproval(approval.opID, true) }
                         .accessibilityLabel(String(localized: "Allow \(call.function.name)"))
                         .accessibilityIdentifier("OwnerApproval.Allow.\(approval.opID)")
+                    if standing != nil {
+                        Button("Always allow") { onAlwaysAllow(approval) }
+                            .accessibilityIdentifier("OwnerApproval.AlwaysAllow.\(approval.opID)")
+                    }
                     Button("Deny") { onApproval(approval.opID, false) }
                         .accessibilityLabel(String(localized: "Deny \(call.function.name)"))
                         .accessibilityIdentifier("OwnerApproval.Deny.\(approval.opID)")
@@ -3201,6 +3224,18 @@ private struct ToolCallChip: View {
                 .disabled(approval.unavailable)
                 .padding(.horizontal, 10)
                 .padding(.bottom, 8)
+                if let standing, !approval.unavailable {
+                    Group {
+                        switch standing {
+                        case .webPages: Text("Always allow applies to all future public web pages. You can turn it off in Settings → Tools.")
+                        case .connectorTool: Text("Always allow applies to this tool only. You can review and revoke it in Settings → Experimental.")
+                        }
+                    }
+                    .font(.rapid(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
+                }
             }
             if expanded {
                 VStack(alignment: .leading, spacing: 6) {

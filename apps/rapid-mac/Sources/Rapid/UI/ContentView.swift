@@ -133,7 +133,6 @@ struct ContentView: View {
     @State private var artifactLibrary = ArtifactLibrary()
     @Environment(VideoGenViewModel.self) private var video
     @Environment(DictationController.self) private var dictation
-    @Environment(SamplingConfig.self) private var sampling
     @Environment(UpdateChecker.self) private var updater
     @Environment(QuickstartCoordinator.self) private var quickstart
     @Environment(BrowseApprovalStore.self) private var browseApproval
@@ -167,7 +166,8 @@ struct ContentView: View {
     @AppStorage(VideoFeatureConfig.enabledKey)
     private var videoGenerationEnabled = VideoFeatureConfig.defaultEnabled
     @AppStorage(ComputerUseFeatureConfig.enabledKey)
-    private var computerUseEnabled = ComputerUseFeatureConfig.defaultEnabled
+    private var computerUseChosen = ComputerUseFeatureConfig.defaultEnabled
+    private var computerUseEnabled: Bool { ComputerUseFeatureConfig.isOffered && computerUseChosen }
     @AppStorage(ShareComputeFeatureConfig.enabledKey)
     private var shareComputeEnabled = ShareComputeFeatureConfig.defaultEnabled
     /// Window-level conversation search, opened from the toolbar.
@@ -201,7 +201,7 @@ struct ContentView: View {
     @Environment(SettingsRouter.self) private var settingsRouter
     /// #223: launch-time auto-start "needs download" state — the empty
     /// state names the pending pull when non-nil.
-    @State private var autoStartPendingDownload: (alias: String, sizeText: String?)?
+    @State private var autoStartPendingDownload: LaunchPendingDownload?
     /// Catalog snapshot, owned here rather than in ``ChatView`` so the
     /// chat surface and the Launch page resolve readiness from the SAME
     /// inputs. Two views calling the same pure function on different
@@ -396,7 +396,14 @@ struct ContentView: View {
         displayedModelSwitch: ServerManager.PendingModelSwitch?
     ) -> some View {
         content
-        .onChange(of: readiness) { _, new in activeChat.startAndSendIntent.modelBecame(new) }
+        .onChange(of: readiness) { _, new in
+            for chat in openChats { chat.startAndSendIntent.modelBecame(new) }
+        }
+        .onChange(of: queuedDownloads) { _, new in
+            for (chat, download) in zip(openChats, new) {
+                chat.startAndSendIntent.downloadBecame(download?.status)
+            }
+        }
         .onChange(of: server.state) { oldState, newState in
             // A chat-model replacement can keep the process or respawn it.
             // Dictation owns the same reconciliation entry point for both so
@@ -1198,7 +1205,7 @@ struct ContentView: View {
         Self.readinessCacheState(
             for: alias, entries: catalogEntries,
             loaded: catalogLoaded && catalogGeneration == downloads.cacheGeneration,
-            pendingDownloadAlias: autoStartPendingDownload?.alias
+            pendingDownloadAlias: autoStartPendingDownload?.alias(at: downloads.cacheGeneration)
         )
     }
 
@@ -1334,6 +1341,23 @@ struct ContentView: View {
             settingsRouter.route(.openModelManagement) {
                 openWindow(id: "settings")
             }
+        }
+    }
+
+    private struct QueuedDownload: Equatable {
+        let message: UUID
+        let status: DownloadManager.Job.Status?
+    }
+
+    /// The saved chat waits behind a temporary one and keeps its message.
+    private var openChats: [ChatViewModel] { [chat] + (temporaryChat.session.map { [$0.chat] } ?? []) }
+
+    /// The download each queued message waits on, watched here because its
+    /// chat may be off screen when it ends.
+    private var queuedDownloads: [QueuedDownload?] {
+        openChats.map { chat in
+            guard let pending = chat.startAndSendIntent.pending, pending.wait == .download else { return nil }
+            return QueuedDownload(message: pending.id, status: downloads.job(for: pending.alias)?.status)
         }
     }
 
@@ -2127,12 +2151,13 @@ struct ContentView: View {
         guard !Task.isCancelled,
               maintenanceGeneration == downloads.cacheGeneration else { return }
         let sessionCatalog: [ModelEntry]
+        let sessionGeneration = suppliedCatalog == nil ? downloads.cacheGeneration : catalogGeneration
         if let suppliedCatalog {
             sessionCatalog = suppliedCatalog
         } else if let binary = server.binaryPath {
             sessionCatalog = await ModelCatalogCache.shared.freshEntries(
                 binary: binary,
-                generation: downloads.cacheGeneration
+                generation: sessionGeneration
             )
         } else {
             sessionCatalog = []
@@ -2159,6 +2184,7 @@ struct ContentView: View {
 
         async let chatRestore = runLaunchAutoStart(
             catalogEntries: ModelSelectionPurpose.chat.entries(in: sessionCatalog),
+            generation: sessionGeneration,
             launchPlan: launchPlan
         )
         await dictation.bootstrap(deferModelPreparation: true)
@@ -2193,6 +2219,20 @@ struct ContentView: View {
         }
     }
 
+    /// The model launch wanted to start but did not find on disk. That is only
+    /// known for the inventory launch read: once a download lands, the same
+    /// marker would keep saying "isn't downloaded yet" about weights that are
+    /// there, and a message queued behind the download would never be sent.
+    struct LaunchPendingDownload: Equatable {
+        let alias: String
+        let sizeText: String?
+        let generation: UInt
+
+        func alias(at generation: UInt) -> String? {
+            self.generation == generation ? alias : nil
+        }
+    }
+
     private enum LaunchAutoStartOutcome {
         case noPrimaryLaunch
         case primaryLaunchPending
@@ -2200,6 +2240,7 @@ struct ContentView: View {
 
     private func runLaunchAutoStart(
         catalogEntries: [ModelEntry],
+        generation: UInt,
         launchPlan: SessionModelRestore.LaunchPlan
     ) async -> LaunchAutoStartOutcome {
         guard launchPlan.shouldAutoStart else {
@@ -2239,8 +2280,8 @@ struct ContentView: View {
         // measured footprint is trusted over ModelSizing's estimate (which
         // over-states low-bit / MoE models — e.g. bonsai-27b-2bit reads as
         // ~14.8 GB but really fits 16 GB), so a cached tier pick must not be
-        // rejected here. Mirrors ModelPickerBar.handleStartTap, the switch
-        // gate above, and CacheAwareDefault.bucketedFits.
+        // rejected here. Mirrors the switch gate above and
+        // CacheAwareDefault.bucketedFits.
         let rejectsAlias: (String) -> Bool = { candidate in
             !ModelSizing.isAvailable(
                 alias: candidate,
@@ -2317,7 +2358,9 @@ struct ContentView: View {
                 ?? (footprint.paramsBillions == nil
                     ? nil
                     : "~" + DownloadProgress.formatBytes(DownloadProgress.bytes(fromDouble: footprint.weightsGB * Double(1 << 30))))
-            autoStartPendingDownload = (alias: pending, sizeText: sizeText)
+            autoStartPendingDownload = LaunchPendingDownload(
+                alias: pending, sizeText: sizeText, generation: generation
+            )
             alias = pending
             return .noPrimaryLaunch
         case .skip:

@@ -7,6 +7,7 @@ from openai import AsyncOpenAI
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.openai import OpenAIProvider
 
+from .cloud import cloud_http_client, cloud_url
 from .execution_metrics import ExecutionChatModel
 from .loopback_transport import AsyncLoopbackTransport
 
@@ -29,8 +30,21 @@ def inference_url(value: str) -> str:
     return urlunsplit(("http", f"{host}:{url.port}", "/v1", "", ""))
 
 
+def turn_endpoint(value: str) -> str:
+    """Where a turn may be answered: this Mac, or the one cloud service."""
+    return cloud_url(value) or inference_url(value)
+
+
 class ModelClients:
-    def __init__(self, *, http_client: httpx.AsyncClient | None = None):
+    def __init__(
+        self,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+        cloud_client: httpx.AsyncClient | None = None,
+        cache_persist: bool = True,
+    ):
+        self._cache_persist = cache_persist
+        self._cloud_client = cloud_client
         self._http = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(180, connect=5),
             trust_env=False,
@@ -40,7 +54,20 @@ class ModelClients:
         self._clients: dict[tuple[str, str], AsyncOpenAI] = {}
         self._models: dict[tuple[str, str, str], ExecutionChatModel] = {}
 
+    @property
+    def _cloud(self) -> httpx.AsyncClient:
+        # Made when first needed: a proxy setting it cannot read must not keep
+        # the models on this Mac from answering.
+        if self._cloud_client is None:
+            try:
+                self._cloud_client = cloud_http_client()
+            except (ValueError, ImportError) as error:
+                raise httpx.UnsupportedProtocol("unusable proxy setting") from error
+        return self._cloud_client
+
     def model(self, endpoint: str, model: str, credential: str | None = None):
+        if service := cloud_url(endpoint):
+            return self._cloud_model(service, model, credential)
         endpoint = inference_url(endpoint)
         key = (endpoint, credential or "rapid-local")
         if key not in self._clients:
@@ -52,7 +79,7 @@ class ModelClients:
             )
         model_key = (*key, model)
         if model_key not in self._models:
-            self._models[model_key] = ExecutionChatModel(
+            self._models[model_key] = local = ExecutionChatModel(
                 model,
                 provider=OpenAIProvider(openai_client=self._clients[key]),
                 profile=OpenAIModelProfile(
@@ -61,13 +88,33 @@ class ModelClients:
                     openai_supports_strict_tool_definition=False,
                 ),
             )
+            local.cache_persist = self._cache_persist
         return self._models[model_key]
+
+    def _cloud_model(self, endpoint, model, credential):
+        # Built per turn: the key is short-lived and is not kept after it.
+        client = AsyncOpenAI(
+            base_url=endpoint,
+            api_key=credential or "",
+            max_retries=0,
+            http_client=self._cloud,
+        )
+        return ExecutionChatModel(
+            model,
+            provider=OpenAIProvider(openai_client=client),
+            profile=OpenAIModelProfile(
+                openai_chat_send_back_thinking_parts=False,
+                openai_chat_supports_max_completion_tokens=False,
+                openai_supports_strict_tool_definition=False,
+            ),
+        )
 
     async def vision_capability(self, endpoint, model, credential=None):
         """Return True/False only for well-formed selected-model capabilities."""
         try:
-            response = await self._http.get(
-                inference_url(endpoint) + "/models",
+            http = self._cloud if cloud_url(endpoint) else self._http
+            response = await http.get(
+                turn_endpoint(endpoint) + "/models",
                 headers={"Authorization": "Bearer " + (credential or "rapid-local")},
                 timeout=5,
             )
@@ -82,6 +129,11 @@ class ModelClients:
             return "vision" in capabilities
         except (httpx.HTTPError, ValueError, KeyError, TypeError, StopIteration):
             return None
+
+    def connectors(self, endpoint, credential=None):
+        from .tools.connectors import ConnectorClient
+
+        return ConnectorClient(self._http, inference_url(endpoint), credential)
 
     async def folder_results(self, endpoint, scope, query, credential=None):
         """Read only the explicit local index; never open source files or redirect."""
@@ -176,5 +228,7 @@ class ModelClients:
         for client in self._clients.values():
             await client.close()
         await self._http.aclose()
+        if self._cloud_client is not None:
+            await self._cloud_client.aclose()
         self._clients.clear()
         self._models.clear()

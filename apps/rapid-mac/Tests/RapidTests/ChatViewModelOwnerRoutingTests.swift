@@ -33,6 +33,262 @@ struct ChatViewModelOwnerRoutingTests {
         await model._testingWaitForCurrentTurn()
         #expect(model.successfulReplyCount == (text == "Hi" ? 1 : 0))
     }
+    @Test func settingsAndInstructionsTravelWithTheTurn() async throws {
+        let config = config(); config.chatBackend = .ownerV1
+        let client = try await fake()
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let sampling = SamplingConfig(defaults: defaults)
+        sampling.temperature = 0.2
+        sampling.topP = 0.5
+        sampling.maxTokens = 20_000
+        sampling.enableThinking = true
+        let instructions = CustomInstructionsConfig.ephemeral()
+        instructions.global = "Answer like a pirate."
+        let model = ChatViewModel(chatBackendConfig: config, ownerClientFactory: { client }, sampling: sampling, customInstructions: instructions, persistsConversations: false)
+        model.setConversationInstructions("Keep it to one line.")
+        model.send("hello", alias: "model")
+        await model._testingWaitForCurrentTurn()
+        let sent = await client.calls.compactMap { if case .submit(let request, _) = $0 { request } else { nil } }
+        let request = try #require(sent.first)
+        #expect(request.thinking)
+        #expect(request.temperature == 0.2)
+        #expect(request.topP == 0.5)
+        #expect(request.maxTokens == 20_000)
+        #expect(request.repetitionPenalty == nil)
+        let text = try #require(request.instructions)
+        #expect(text.contains("Answer like a pirate."))
+        #expect(text.contains("Keep it to one line."))
+        #expect(!text.contains("Current date"))
+    }
+    /// Plays one turn whose question and answer the harness calls `user` and `answer`.
+    private func play(_ client: FakeChatTurnClient, user: String, answer: String) async {
+        let events = OwnerChatSessionTests()
+        await client.setFrames([
+            events.frame(#"{"type":"turn.started","message_id":"\#(user)","parent_message_id":null,"branch_id":"b","model":"m","thinking":false}"#, 1),
+            events.frame(#"{"type":"text.delta","part_id":"p","text":"\#(answer)"}"#, 2),
+            events.frame(#"{"type":"turn.terminal","outcome":"completed","final_message_id":"\#(answer)"}"#, 3)
+        ])
+    }
+    private func lastRequest(_ client: FakeChatTurnClient) async -> ChatTurnRequest? {
+        await client.calls.compactMap { if case .submit(let request, _) = $0 { request } else { nil } }.last
+    }
+
+    @Test func editRetryAndSwitchFollowTheAnswersOnScreen() async throws {
+        let config = config(); config.chatBackend = .ownerV1
+        let client = try await fake()
+        let model = ChatViewModel(chatBackendConfig: config, ownerClientFactory: { client }, persistsConversations: false)
+
+        await play(client, user: "u1", answer: "a1")
+        model.send("one", alias: "m"); await model._testingWaitForCurrentTurn()
+        #expect(await lastRequest(client)?.fromMessageID == nil)
+        #expect(await client.workspaces == [nil])
+
+        await play(client, user: "u2", answer: "a2")
+        model.send("two", alias: "m"); await model._testingWaitForCurrentTurn()
+        #expect(await lastRequest(client)?.fromMessageID == "a1")
+
+        // Ask the first question again.
+        await play(client, user: "u1", answer: "a3")
+        let first = try #require(model.messages.first { $0.content == "a1" })
+        #expect(model.retryAssistantMessage(id: first.id, alias: "m")); await model._testingWaitForCurrentTurn()
+        #expect(await lastRequest(client)?.mode == .regenerate)
+        #expect(await lastRequest(client)?.fromMessageID == "u1")
+        #expect(model.messages.map(\.content) == ["one", "a3"])
+
+        // Back to the older answer, with everything under it, and continue there.
+        let newer = try #require(model.messages.last)
+        #expect(model.branchPosition(of: newer.id)?.count == 2)
+        #expect(model.stepBranch(from: newer.id, by: -1))
+        #expect(model.messages.map(\.content) == ["one", "a1", "two", "a2"])
+        await play(client, user: "u4", answer: "a4")
+        model.send("three", alias: "m"); await model._testingWaitForCurrentTurn()
+        #expect(await lastRequest(client)?.mode == .append)
+        #expect(await lastRequest(client)?.fromMessageID == "a2")
+
+        // Edit the very first question: a new start of the same chat.
+        await play(client, user: "u5", answer: "a5")
+        #expect(model.editUserMessage(id: model.messages[0].id, newContent: "ONE", alias: "m")); await model._testingWaitForCurrentTurn()
+        #expect(await lastRequest(client)?.fromMessageID == "")
+        #expect(await lastRequest(client)?.text == "ONE")
+        #expect(model.messages.map(\.content) == ["ONE", "a5"])
+    }
+
+    @Test func aStoppedAnswerIsNotForgotten() async throws {
+        let config = config(); config.chatBackend = .ownerV1
+        let client = try await fake()
+        let model = ChatViewModel(chatBackendConfig: config, ownerClientFactory: { client }, persistsConversations: false)
+        let events = OwnerChatSessionTests()
+        await client.setFrames([
+            events.frame(#"{"type":"turn.started","message_id":"u1","parent_message_id":null,"branch_id":"b","model":"m","thinking":false}"#, 1),
+            events.frame(#"{"type":"text.delta","part_id":"p","text":"half an answer"}"#, 2),
+            events.frame(#"{"type":"turn.terminal","outcome":"cancelled"}"#, 3)
+        ])
+        model.send("one", alias: "m"); await model._testingWaitForCurrentTurn()
+        await play(client, user: "u2", answer: "a2")
+        model.send("go on", alias: "m"); await model._testingWaitForCurrentTurn()
+        let request = try #require(await lastRequest(client))
+        #expect(request.fromMessageID == "u1")
+        #expect(request.earlier == [.init(role: "assistant", text: "half an answer", attachmentIDs: [])])
+        // Stored now, so it is not sent again.
+        await play(client, user: "u3", answer: "a3")
+        model.send("more", alias: "m"); await model._testingWaitForCurrentTurn()
+        #expect(await lastRequest(client)?.fromMessageID == "a2")
+        #expect(await lastRequest(client)?.earlier == nil)
+    }
+
+    /// A new harness conversation must still know what the old one had read.
+    @Test func rowsQuotingFilesAreMarked() async throws {
+        let config = config(); config.chatBackend = .ownerV1
+        for quotes in [true, false] {
+            let client = try await fake()
+            let model = ChatViewModel(chatBackendConfig: config, ownerClientFactory: { client }, persistsConversations: false)
+            var passage = ChatMessage(role: .system, content: "Contract", wireVisibility: .transcriptOnly)
+            passage.ownerSource = try JSONDecoder().decode(ChatWireSource.self, from: Data(#"{"source_id":"\#(quotes ? "local-search:t:1" : "1")","call_id":"c","title":"Contract"}"#.utf8))
+            model.devSeedMessages([.init(role: .user, content: "what does it say"), .init(role: .assistant, content: "it says 42"), passage])
+            await play(client, user: "u1", answer: "a1")
+            model.send("go on", alias: "m"); await model._testingWaitForCurrentTurn()
+            let earlier = try #require(await lastRequest(client)?.earlier)
+            #expect(earlier.map(\.text) == ["what does it say", "it says 42"])
+            #expect(earlier.allSatisfy { $0.localOnly == (quotes ? true : nil) })
+        }
+    }
+
+    @Test func aChatFromBeforeIdsKeepsTheHistoryTheHarnessHas() async throws {
+        let config = config(); config.chatBackend = .ownerV1
+        let client = try await fake()
+        let model = ChatViewModel(chatBackendConfig: config, ownerClientFactory: { client }, persistsConversations: false)
+        await play(client, user: "u1", answer: "a1")
+        model.send("one", alias: "m"); await model._testingWaitForCurrentTurn()
+        model._testingForgetOwnerMessageIDs()
+        await client.alreadyAnswered()
+        await play(client, user: "u2", answer: "a2")
+        model.send("two", alias: "m"); await model._testingWaitForCurrentTurn()
+        #expect(await lastRequest(client)?.fromMessageID == nil)
+        #expect(await lastRequest(client)?.earlier == nil)
+    }
+
+    @Test func changingAChatFromBeforeIdsFollowsTheScreen() async throws {
+        let config = config(); config.chatBackend = .ownerV1
+        for edits in [true, false] {
+            let client = try await fake()
+            let model = ChatViewModel(chatBackendConfig: config, ownerClientFactory: { client }, persistsConversations: false)
+            for n in 1...3 {
+                await play(client, user: "u\(n)", answer: "a\(n)")
+                model.send("q\(n)", alias: "m"); await model._testingWaitForCurrentTurn()
+            }
+            model._testingForgetOwnerMessageIDs()
+            await client.alreadyAnswered()
+            await play(client, user: "u4", answer: "a4")
+            if edits { #expect(model.editUserMessage(id: model.messages[2].id, newContent: "Q2", alias: "m")) }
+            else { model.regenerateLast(alias: "m") }
+            await model._testingWaitForCurrentTurn()
+            let request = try #require(await lastRequest(client))
+            #expect(request.fromMessageID == "")
+            #expect(request.text == (edits ? "Q2" : "q3"))
+            #expect(request.earlier?.map(\.text) == (edits ? ["q1", "a1"] : ["q1", "a1", "q2", "a2"]))
+        }
+    }
+
+    @Test func thinkingStaysWithTheStepItLedTo() async throws {
+        let config = config(); config.chatBackend = .ownerV1
+        let client = try await fake()
+        let model = ChatViewModel(chatBackendConfig: config, ownerClientFactory: { client }, persistsConversations: false)
+        let events = OwnerChatSessionTests()
+        await client.setFrames([
+            events.frame(#"{"type":"turn.started","message_id":"u","parent_message_id":null,"branch_id":"b","model":"m","thinking":true}"#, 1),
+            events.frame(#"{"type":"reasoning.delta","part_id":"0:0","text":"look it "}"#, 2),
+            events.frame(#"{"type":"reasoning.delta","part_id":"0:0","text":"up"}"#, 3),
+            events.frame(#"{"type":"tool.started","call_id":"c","name":"web_search","args":{}}"#, 4),
+            events.frame(#"{"type":"tool.result","call_id":"c","result":"found"}"#, 5),
+            events.frame(#"{"type":"reasoning.delta","part_id":"1:0","text":"now answer"}"#, 6),
+            events.frame(#"{"type":"text.delta","part_id":"1:1","text":"done"}"#, 7),
+            events.frame(#"{"type":"turn.terminal","outcome":"completed","final_message_id":"a","usage":{"input_tokens":9,"output_tokens":4,"requests":2}}"#, 8)
+        ])
+        model.send("go", alias: "m"); await model._testingWaitForCurrentTurn()
+        let answers = model.messages.filter { $0.role == .assistant }
+        #expect(answers.map(\.reasoning) == ["look it up", "now answer"])
+        #expect(answers.map(\.content) == ["", "done"])
+        #expect(answers.allSatisfy { $0.status == .complete })
+        // Two requests: their summed tokens say nothing about this answer's speed.
+        #expect(answers.last?.stats != nil && answers.last?.stats?.completionTokens == nil)
+    }
+
+    @Test func onlyTheStepThatFailedIsMarkedFailed() throws {
+        var projection = ChatTurnProjection(turnID: "t")
+        projection.parts = [.text(id: "a", text: "Let me look."), .tool(.init(callID: "c")), .text(id: "b", text: "Half")]
+        func assistant() -> [ChatMessage] {
+            ownerProjectionMessages(projection, assistantID: UUID(), createdAt: Date()).filter { $0.role == .assistant }
+        }
+        #expect(assistant().map(\.status) == [.complete, .complete, .streaming])
+        projection.terminal = try JSONDecoder().decode(ChatWireTurnTerminal.self, from: Data(#"{"type":"turn.terminal","outcome":"error","error_code":"x"}"#.utf8))
+        #expect(assistant().map(\.status) == [.complete, .complete, .failed])
+        #expect(assistant().map(\.errorMessage) == [nil, nil, ownerFailureMessage("generation_failed")])
+    }
+
+    @Test func aTurnThatEndsWhileThinkingKeepsTheThought() throws {
+        var projection = ChatTurnProjection(turnID: "t")
+        projection.parts = [.tool(.init(callID: "c"))]
+        projection.terminal = try JSONDecoder().decode(ChatWireTurnTerminal.self, from: Data(#"{"type":"turn.terminal","outcome":"cancelled"}"#.utf8))
+        let rows = ownerProjectionMessages(projection, thinking: [1: "hm"], assistantID: UUID(), createdAt: Date()).filter { $0.role == .assistant }
+        #expect(rows.map(\.reasoning) == ["", "hm"])
+        #expect(rows.map(\.status) == [.complete, .failed])
+    }
+
+    @Test func aThoughtKeepsItsRowWhenTheAnswerStarts() {
+        var projection = ChatTurnProjection(turnID: "t")
+        projection.parts = [.tool(.init(callID: "c"))]
+        let id = UUID(), date = Date()
+        let before = ownerProjectionMessages(projection, thinking: [1: "hm"], assistantID: id, createdAt: date).last
+        projection.parts.append(.text(id: "b", text: "Yes"))
+        let after = ownerProjectionMessages(projection, thinking: [1: "hm"], assistantID: id, createdAt: date).last
+        #expect(before?.id == after?.id && before?.reasoning == "hm" && after?.reasoning == "hm")
+        #expect(before?.status == .streaming && after?.content == "Yes")
+    }
+
+    @Test func askingAgainDoesNotUploadTwice() async throws {
+        let config = config(); config.chatBackend = .ownerV1
+        let client = try await fake()
+        let model = ChatViewModel(chatBackendConfig: config, ownerClientFactory: { client }, persistsConversations: false)
+        let file = try ChatFileAttachment(filename: "a.txt", kind: .txt, extractedText: "hello", sourceByteCount: 5)
+        await play(client, user: "u1", answer: "a1")
+        model.send("read", alias: "m", fileAttachments: [file]); await model._testingWaitForCurrentTurn()
+        model.regenerateLast(alias: "m"); await model._testingWaitForCurrentTurn()
+        let uploads = await client.calls.filter { if case .upload = $0 { true } else { false } }
+        #expect(uploads.count == 1)
+        #expect(await lastRequest(client)?.attachmentIDs == [])
+        #expect(await lastRequest(client)?.mode == .regenerate)
+    }
+
+    @Test func messageIDsSurviveSaving() throws {
+        var row = ChatMessage(role: .assistant, content: "x")
+        row.ownerMessageID = "a1"
+        let saved = try JSONDecoder().decode(ChatMessage.self, from: JSONEncoder().encode(row))
+        #expect(saved.ownerMessageID == "a1")
+    }
+
+    @Test func untouchedLimitLeavesRoomForThinking() async throws {
+        let config = config(); config.chatBackend = .ownerV1
+        let client = try await fake()
+        let sampling = SamplingConfig(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let model = ChatViewModel(chatBackendConfig: config, ownerClientFactory: { client }, sampling: sampling, persistsConversations: false)
+        model.send("hello", alias: "model")
+        await model._testingWaitForCurrentTurn()
+        let sent = await client.calls.compactMap { if case .submit(let request, _) = $0 { request } else { nil } }
+        #expect(try #require(sent.first).maxTokens == 32_768)
+    }
+    @Test func olderOwnerNeverIgnoresInstructions() async throws {
+        let config = config(); config.chatBackend = .ownerV1
+        let client = try await fake()
+        await client.pretendToBeOlder()
+        let instructions = CustomInstructionsConfig.ephemeral()
+        instructions.global = "Answer like a pirate."
+        let model = ChatViewModel(chatBackendConfig: config, ownerClientFactory: { client }, customInstructions: instructions, persistsConversations: false)
+        model.send("hello", alias: "model")
+        await model._testingWaitForCurrentTurn()
+        #expect(await client.calls.isEmpty)
+        #expect(model.messages.last?.status == .failed)
+        #expect(model.messages.last?.errorMessage?.contains("older copy") == true)
+    }
     @Test func fileAttachmentsUploadBeforeTurn() async throws {
         let config = config(); config.chatBackend = .ownerV1
         let client = try await fake()
@@ -122,7 +378,7 @@ struct ChatViewModelOwnerRoutingTests {
         else { Issue.record("Expected turn submission after uploads") }
     }
     @Test func imageTerminalErrorsShowMessage() async throws {
-        for (code, message) in [("image_model_unsupported", "The selected model can't read images. Choose a vision model or remove the image."), ("image_capability_unknown", "Could not determine whether the selected model can read images. Please retry.")] {
+        for (code, message) in [("image_model_unsupported", "This model can't read images. Choose one that can, or remove the image."), ("image_capability_unknown", "Couldn't tell whether this model can read images. Try again.")] {
             let config = config(); config.chatBackend = .ownerV1
             let client = try await fake()
             let frame = Data("id: turn-1:1\nevent: turn.terminal\ndata: {\"turn_id\":\"turn-1\",\"seq\":1,\"event\":{\"type\":\"turn.terminal\",\"outcome\":\"error\",\"error_code\":\"\(code)\"}}\n\n".utf8)
@@ -133,6 +389,48 @@ struct ChatViewModelOwnerRoutingTests {
             #expect(model.messages.last?.status == .failed)
             #expect(model.messages.last?.errorMessage == message)
         }
+    }
+    @Test("A failed answer says what would help", arguments: [
+        ("model_unreachable", FailureDiagnosis.Kind.engineNotRunning), ("model_out_of_memory", .modelOutOfMemory),
+        ("context_length_exceeded", .promptTooLong), ("generation_failed", .requestFailed),
+        ("empty_final_answer", .requestFailed), ("local_search_unavailable", nil)
+    ])
+    func failuresAreDiagnosed(code: String, kind: FailureDiagnosis.Kind?) async throws {
+        let config = config(); config.chatBackend = .ownerV1
+        let client = try await fake()
+        let events = OwnerChatSessionTests()
+        await client.setFrames([
+            events.frame(#"{"type":"text.delta","part_id":"fallback","text":"I couldn't complete this answer."}"#, 1),
+            events.frame(#"{"type":"turn.terminal","outcome":"error","error_code":"\#(code)"}"#, 2)
+        ])
+        let model = ChatViewModel(chatBackendConfig: config, ownerClientFactory: { client }, persistsConversations: false)
+        model.send("hello", alias: "model")
+        await model._testingWaitForCurrentTurn()
+        let row = try #require(model.messages.last)
+        #expect(row.status == .failed && row.failureKind == kind && model.lastFailureKind == kind)
+        // Only the harness's own explanation is worth keeping as text.
+        #expect(row.content.isEmpty == (kind != nil))
+        #expect(row.errorMessage?.contains(code) == false)
+        #expect((model.lastError == nil) == (kind == nil))
+    }
+    @Test func answersCountOnceAsDelivered() async throws {
+        let image = try ChatImageAttachment(filename: "a.png", mimeType: "image/png", data: Data([1]))
+        for images in [[], [image]] {
+            let config = config(); config.chatBackend = .ownerV1
+            let client = try await fake()
+            await play(client, user: "u", answer: "a")
+            var chats = 0, pictures = 0
+            let model = ChatViewModel(chatBackendConfig: config, ownerClientFactory: { client }, persistsConversations: false,
+                                      onProductValueDelivered: { if $0 == .chatReply { chats += 1 } }, onImageReplyDelivered: { pictures += 1 })
+            model.send("hello", alias: "model", supportsImageInput: true, imageAttachments: images)
+            await model._testingWaitForCurrentTurn()
+            #expect(chats == (images.isEmpty ? 1 : 0) && pictures == images.count)
+        }
+    }
+    @Test func sourcesDoNotHideTheAnswerTheyFollow() {
+        let answer = ChatMessage(role: .assistant, content: "Sunny", status: .complete)
+        let source = ChatMessage(role: .system, content: "Forecast", wireVisibility: .transcriptOnly)
+        #expect(ChatViewModel.settledTurn([ChatMessage(role: .user, content: "Weather?"), answer, source])?.assistantID == answer.id)
     }
     @Test func uploadFailureFailsPlaceholder() async throws {
         let config = config(); config.chatBackend = .ownerV1
@@ -218,21 +516,9 @@ struct ChatViewModelOwnerRoutingTests {
             if model.lastError != nil { break }
             try await Task.sleep(for: .milliseconds(10))
         }
-        #expect(model.lastError == "Couldn't confirm the stop — the harness may still be running this turn.")
+        #expect(model.lastError == "Couldn't confirm the stop. The answer may still be running.")
         #expect(await client.calls.filter { if case .cancel = $0 { true } else { false } }.count == 3)
         #expect(model.isStreaming)
-    }
-    @Test func ownerBranchNavigationDisabled() async throws {
-        let config = config(); config.chatBackend = .ownerV1
-        let client = try await fake()
-        let model = ChatViewModel(chatBackendConfig: config, ownerClientFactory: { client }, persistsConversations: false)
-        model.send("hello", alias: "model"); await model._testingWaitForCurrentTurn()
-        let user = try #require(model.messages.first)
-        let count = model.messages.count
-        #expect(!model.editUserMessage(id: user.id, newContent: "changed", alias: "model"))
-        #expect(!model.selectBranch(at: 0, forSiblingOf: user.id))
-        model.regenerateLast(alias: "model")
-        #expect(model.messages.count == count)
     }
     @Test func stopSendsCancel() async throws {
         let config = config(); config.chatBackend = .ownerV1
@@ -316,12 +602,12 @@ struct ChatViewModelOwnerRoutingTests {
         await client.setOperationError(.beforeHeaders)
         model.resolveOwnerPermission(opID: "op", allow: true)
         for _ in 0..<100 { if model.lastError != nil { break }; try await Task.sleep(for: .milliseconds(10)) }
-        #expect(model.lastError == "Couldn't send your approval — try again.")
+        #expect(model.lastError == "Couldn't send your answer. Try again.")
         #expect(model.ownerApprovals["op"]?.unavailable == false)
         await client.setOperationError(nil); await client.setResponseError(.beforeHeaders)
         model.resolveOwnerPermission(opID: "op", allow: false)
         for _ in 0..<100 { if model.lastError != nil { break }; try await Task.sleep(for: .milliseconds(10)) }
-        #expect(model.lastError == "Couldn't send your approval — try again.")
+        #expect(model.lastError == "Couldn't send your answer. Try again.")
         #expect(model.ownerApprovals["op"]?.unavailable == false)
     }
 

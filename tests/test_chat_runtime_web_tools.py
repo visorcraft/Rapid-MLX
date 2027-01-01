@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from rapid_mlx.chat_runtime.tools import web
+from rapid_mlx.chat_runtime.tools.page import _read_html, direct_fetch, page_result
 from rapid_mlx.chat_runtime.tools.web import WebTools
 
 CITY = {
@@ -267,9 +268,8 @@ async def test_keyed_errors_are_typed_not_silently_fallback_or_leaked(status, co
     assert "test-secret" not in str(asdict(result))
 
 
-@pytest.mark.parametrize("direct", [False, True], ids=["provider", "direct-page"])
 @pytest.mark.parametrize("declared", [True, False], ids=["declared", "streamed"])
-async def test_response_byte_cap_and_cleanup(public_dns, direct, declared):
+async def test_response_byte_cap_and_cleanup(declared):
     closed = asyncio.Event()
 
     class Stream(httpx.AsyncByteStream):
@@ -281,8 +281,6 @@ async def test_response_byte_cap_and_cleanup(public_dns, direct, declared):
             closed.set()
 
     def handler(request):
-        if direct and request.url.host == "api.keenable.ai":
-            return httpx.Response(503)
         return httpx.Response(
             200,
             stream=Stream(),
@@ -292,12 +290,77 @@ async def test_response_byte_cap_and_cleanup(public_dns, direct, declared):
             },
         )
 
-    tool = client(handler)
-    result = (
-        await tool.fetch("https://example.com") if direct else await tool.search("news")
-    )
+    result = await client(handler).search("news")
     assert result.error.code == "response_too_large"
     assert closed.is_set()
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "streamed"])
+async def test_a_very_long_page_is_read_up_to_its_limit(public_dns, declared):
+    closed = asyncio.Event()
+    chunks = 0
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks
+            yield b"<main><p>The opening paragraph.</p>"
+            while True:
+                chunks += 1
+                yield b"<p>" + b"x" * web.RESPONSE_CAP
+
+        async def aclose(self):
+            closed.set()
+
+    def handler(request):
+        size = str(web.PAGE_RESPONSE_CAP * 2)
+        return httpx.Response(
+            200,
+            stream=Stream(),
+            headers={
+                "Content-Type": "text/html",
+                **({"Content-Length": size} if declared else {}),
+            },
+        )
+
+    result = await direct_fetch("https://example.com", httpx.MockTransport(handler))
+    assert result.content.startswith("The opening paragraph.")
+    assert chunks == 5
+    assert closed.is_set()
+
+
+def page_text(html):
+    url = "https://example.com/a"
+    return page_result(url, *_read_html(url, html)).content
+
+
+def test_page_furniture_marked_by_role_is_left_out():
+    text = page_text(
+        "<body><div role=navigation><div>Menu</div>More menu</div>"
+        "<ul role=menu><li>Item</ul><p role=menu>Kept<p>Before"
+        "<div role=main><div>Inner</div><p>The article.</p></div>After</body>"
+    )
+    assert text == "Inner\n\nThe article."
+    assert "Kept" in page_text("<body><p role=menu>Kept<p>Before</body>")
+
+
+def test_links_to_other_languages_and_empty_entries_are_left_out():
+    text = page_text(
+        "<main><ul><li><a href=https://de.example.com/a hreflang=de>Deutsch</a></li>"
+        "<li><a href=https://other.org/b hreflang=fr>Rapport</a></li>"
+        "<li><nav>Menu</nav></li><li>A source: "
+        "<a href=https://fr.example.com/b hreflang=fr>Le titre</a></li></ul></main>"
+    )
+    assert "Deutsch" not in text
+    assert text.startswith("- [Rapport](https://other.org/b)")
+    assert "- A source: [Le titre](https://fr.example.com/b)" in text
+
+
+def test_places_on_the_same_page_are_not_offered_as_links():
+    text = page_text(
+        "<main><p>A fact<a href='#note'>[1]</a> and "
+        "<a href=/b#part>another page</a>.</p></main>"
+    )
+    assert text.startswith("A fact[1] and [another page](https://example.com/b#part).")
 
 
 async def test_search_output_cap_safe_schemes_dedup_and_snippet_cap():
@@ -726,10 +789,6 @@ async def test_fetch_redirect_same_host_revalidates_and_pins_new_address(monkeyp
     [
         ({"Content-Type": "image/png"}, "unsupported_content"),
         (
-            {"Content-Type": "text/plain", "Content-Length": str(web.RESPONSE_CAP + 1)},
-            "response_too_large",
-        ),
-        (
             {"Content-Type": "text/plain", "Content-Encoding": "unsupported"},
             "invalid_response",
         ),
@@ -1157,3 +1216,41 @@ async def test_today_search_discloses_when_only_old_results_remain():
     result = await client(handler).search("news today")
     assert result.error is None and result.sources == ()
     assert "No results dated today; older results omitted." in result.content
+
+
+async def test_parallel_search():
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.host, request.headers["x-api-key"]))
+        assert json.loads(request.content)["search_queries"] == ["news"]
+        row = {"url": "https://example.com/a", "title": "A", "excerpts": ["x", "y"]}
+        return httpx.Response(
+            200, json={"results": [row, {"url": "https://example.com/b"}]}
+        )
+
+    tools = client(handler, {"RAPID_MLX_BRAVE_API_KEY": "brave"})
+    result = await tools.choosing("parallel", "chosen").search("news")
+    assert seen == [("api.parallel.ai", "chosen")]
+    assert [hit.snippet for hit in result.sources] == ["x … y", ""]
+    # The person's choice belongs to one turn.
+    assert "RAPID_MLX_PARALLEL_API_KEY" not in tools.environ
+
+
+@pytest.mark.parametrize("payload", [{"results": "x"}, {"results": ["x"]}])
+async def test_parallel_rejects_a_malformed_reply(payload):
+    tools = client(lambda request: httpx.Response(200, json=payload))
+    result = await tools.choosing("parallel", "k").search("news")
+    assert result.error.code == "invalid_response"
+
+
+async def test_a_refused_keenable_key_still_searches():
+    def handler(request):
+        if "authorization" in request.headers:
+            return httpx.Response(401)
+        return keenable_response()
+
+    result = await client(handler).choosing("keenable", "old").search("news")
+    assert result.sources and not result.error
+    result = await client(handler).choosing("keenable", "").search("news")
+    assert result.sources

@@ -17,9 +17,6 @@ import UniformTypeIdentifiers
 /// isn't tool-shaped (e.g. "Default model alias") slots in
 /// without inverting the dependency.
 struct SettingsView: View {
-    // #547 §4/§14: category switches and the save-status banner animate via
-    // the shared spring and drop to instant under Reduce Motion.
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(AppearanceConfig.self) private var appearance
     @Environment(CustomInstructionsConfig.self) private var customInstructions
     @Environment(SettingsRouter.self) private var router
@@ -599,15 +596,17 @@ struct SettingsView: View {
                 .toggleStyle(TrailingSettingsToggleStyle())
                 .accessibilityIdentifier("Settings.Experimental.AgentHarnessToggle")
                 SettingsRowDivider()
-                Toggle(isOn: $computerUseEnabled) {
-                    SettingsRowLabel(
-                        title: String(localized: "Enable Computer Use"),
-                        description: String(localized: "Adds the Computer Use tab; Rapid acts only on a task you choose and previews consequential actions for your approval.")
-                    )
+                if ComputerUseFeatureConfig.isOffered {
+                    Toggle(isOn: $computerUseEnabled) {
+                        SettingsRowLabel(
+                            title: String(localized: "Enable Computer Use"),
+                            description: String(localized: "Adds the Computer Use tab; Rapid acts only on a task you choose and previews consequential actions for your approval.")
+                        )
+                    }
+                    .toggleStyle(TrailingSettingsToggleStyle())
+                    .accessibilityIdentifier("Settings.Experimental.ComputerUseToggle")
+                    SettingsRowDivider()
                 }
-                .toggleStyle(TrailingSettingsToggleStyle())
-                .accessibilityIdentifier("Settings.Experimental.ComputerUseToggle")
-                SettingsRowDivider()
                 Toggle(isOn: $shareComputeEnabled) {
                     SettingsRowLabel(
                         title: String(localized: "Enable Share Compute"),

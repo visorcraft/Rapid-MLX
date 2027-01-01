@@ -316,6 +316,7 @@ struct RapidApp: App {
         let temporaryChatController = TemporaryChatController(
             server: manager,
             sampling: samplingConfig,
+            backend: { chatBackendConfig.chatBackend },
             makeTools: { documents, pages, network in
                 CompositeToolRegistry(
                     builtin: BuiltinToolRegistry(
@@ -334,6 +335,7 @@ struct RapidApp: App {
         _cloudAccount = State(initialValue: cloudAccount)
         let chat = ChatViewModel(
             chatBackendConfig: chatBackendConfig,
+            ownerClientFactory: CloudFeature.makeHarness(),
             tools: toolRegistry,
             sampling: samplingConfig,
             customInstructions: customInstructionsConfig,
@@ -346,8 +348,7 @@ struct RapidApp: App {
             onImageReplyDelivered: { [weak starPromptCoordinator] in
                 starPromptCoordinator?.productValueDelivered(.chatReply)
             },
-            cloudAccount: cloudAccount,
-            cloudAnswers: CloudFeature.makeAnswers()
+            cloudAccount: cloudAccount
         )
         // Deterministic AX fixture for the otherwise release-only state where
         // Sparkle is already downloading in the background. Requiring both

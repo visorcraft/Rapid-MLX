@@ -26,7 +26,7 @@ from ..path_policy import resolve_path as file_path
 from ..path_policy import workspace_root
 from ..store import Conflict
 from ..store.actions import TERMINAL_STATES
-from . import TurnDeps, emit_result
+from . import PageVisit, TurnDeps, emit_result
 from .action_policy import (
     Policy,
     actions_enabled,
@@ -34,6 +34,7 @@ from .action_policy import (
     execution_policy,
     file_policy,
 )
+from .connectors import MAX_PREVIEW_CHARS
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_OUTPUT_BYTES = 8192
@@ -356,7 +357,18 @@ class ActionTools:
                 _, op_id = self.prepared.pop(key)
                 self.signals.pop(op_id, None)
 
+    @staticmethod
+    def external(name, deps):
+        """Calls that act outside the work folder: a connector, or a web page."""
+        return PageVisit if name == "web_fetch" else deps.connectors.get(name)
+
     def prepare(self, name, args, deps):
+        if external := self.external(name, deps):
+            summary, preview = external.describe(args)
+            if len(preview) > MAX_PREVIEW_CHARS:
+                # Never ask someone to allow what the request cannot show them.
+                raise ValueError("The arguments are too long to show for approval")
+            return Prepared(name, args, summary, preview, external.policy)
         workspace = deps.workspace
         workspace_root(workspace)
         if name in {"write_file", "patch"}:
@@ -425,7 +437,10 @@ class ActionTools:
 
     async def call(self, ctx, name, args):
         deps = ctx.deps
-        if not actions_enabled() or not deps.action_tools or not deps.workspace:
+        external = self.external(name, deps)
+        if external is None and not (
+            actions_enabled() and deps.action_tools and deps.workspace
+        ):
             return "Action tools are disabled or this conversation has no workspace."
         async with self.lock(deps.conversation_id):
             key = (deps.turn_id, ctx.tool_call_id)
@@ -477,6 +492,7 @@ class ActionTools:
                         prompt=policy.prompt,
                         allow_conversation=policy.allow_conversation,
                         timeout=self.approval_timeout,
+                        **({"preview_limit": MAX_PREVIEW_CHARS} if external else {}),
                     )
                     op_id = op["id"]
                     if invalid:
@@ -531,7 +547,10 @@ class ActionTools:
                     return (op["receipt"] or {}).get(
                         "result", f"Operation {op['state']}; it will not be retried."
                     )
-                if str(Path(deps.workspace).resolve()) != deps.workspace:
+                if (
+                    external is None
+                    and str(Path(deps.workspace).resolve()) != deps.workspace
+                ):
                     await self.store.transition_operation(
                         op_id,
                         op["revision"],
@@ -582,6 +601,13 @@ class ActionTools:
                             "path": str(prepared.path),
                         }
                         state = "succeeded"
+                    elif external:
+                        reply = await external.run(ctx, args)
+                        state = "succeeded" if reply["ok"] else "failed_known"
+                        if reply.get("unknown"):
+                            state = "outcome_unknown"
+                            reply["text"] += "\nIt may have run; do not repeat it."
+                        receipt = {"summary": f"Used {name}", "result": reply["text"]}
                     else:
                         argv = (
                             ["/bin/sh", "-c", args["command"]]

@@ -197,8 +197,10 @@ final class ChatViewModel {
     private var client: ChatStreamClient
     private let chatBackendConfig: ChatBackendConfig
     let ownerDeletions: OwnerConversationDeletion
-    private let ownerWorkspace: URL
+    private let ownerWorkspace: URL?
     private let ownerClientFactory: (@Sendable () async throws -> any ChatTurnClient)?
+    /// Where this chat's process keeps itself; a temporary chat has its own.
+    private let ownerEnvironment: [String: String]
     private(set) var folderChatScope: FolderChatScope?
     private(set) var folderChatTitle: String?
     var folderChatAvailable: Bool { chatBackendConfig.harnessEnabled }
@@ -208,7 +210,7 @@ final class ChatViewModel {
               let attachmentID = source.attachmentID, source.url == nil,
               source.sourceID.hasPrefix("local-search:") else { throw ChatTurnClientError.invalidResponse }
         if let ownerClientFactory { return try await ownerClientFactory().sourcePreview(conversationID: id, attachmentID: attachmentID) }
-        guard let connection = try await ChatOwnerConnection.connectIfEnabled(backend: .ownerV1) else { throw ChatOwnerConnectionError.ownerUnavailable }
+        guard let connection = try await ChatOwnerConnection.connectIfEnabled(backend: .ownerV1, environment: ownerEnvironment) else { throw ChatOwnerConnectionError.ownerUnavailable }
         do {
             let client = try await connection.reconnect()
             let preview = try await client.sourcePreview(conversationID: id, attachmentID: attachmentID)
@@ -233,11 +235,28 @@ final class ChatViewModel {
     // MARK: Cloud conversations
 
     @ObservationIgnored private let cloudAccount: CloudAccountModel?
-    @ObservationIgnored private let cloudAnswers: (any CloudAnswering)?
     /// Set only when a conversation is created, so one that started on this
     /// Mac can never be sent anywhere else.
     private(set) var cloudModelID: String?
     var isCloudChat: Bool { cloudModelID != nil }
+
+    /// The cloud models to choose from: the account's, once one is connected.
+    var cloudModels: [CloudModel] {
+        guard let models = cloudAccount?.account?.models, !models.isEmpty else { return CloudModel.builtIn }
+        return models
+    }
+
+    /// What to call this conversation's model.
+    var cloudModelName: String {
+        (cloudModels + CloudModel.builtIn).first { $0.id == cloudModelID }?.displayName ?? cloudModelID ?? ""
+    }
+
+    /// Later messages of this cloud conversation go to another cloud model.
+    func changeCloudModel(to id: String) {
+        guard isCloudChat, !isStreaming else { return }
+        cloudModelID = id
+    }
+
     /// Tied to the row it happened on, so deleting or branching away from that
     /// row can never leave an instruction that acts on another one.
     private var cloudStop: (row: UUID?, problem: CloudChatError, credit: Decimal?)?
@@ -263,12 +282,12 @@ final class ChatViewModel {
 
     /// A cloud model was picked: the text being written moves to a new cloud
     /// conversation, and goes out only if Send was already pressed.
-    func continueInCloud() {
+    func continueInCloud(model: String = CloudModel.standardID) {
         let wasSent = startAndSendIntent.pending?.conversationID == activeConversationID
         let text = composerDraft
         let source = composerDraftKey
         if wasSent { clearComposerDraft() }
-        startCloudConversation()
+        startCloudConversation(model: model)
         if wasSent {
             send(text, alias: "")
         } else if !text.isEmpty, composerDraft.isEmpty {
@@ -301,9 +320,12 @@ final class ChatViewModel {
     }
 
     private var ownerSessions: [UUID: OwnerChatSession] = [:]
+    private var ownerTurnIsRunning = false
+    private var ownerStopRequested = false
     private var ownerConnections: [UUID: ChatOwnerConnection] = [:]
-    struct OwnerApproval {
+    struct OwnerApproval: Equatable {
         let opID: String
+        let tool: String
         let title: String
         let summary: String
         let preview: String
@@ -578,7 +600,8 @@ final class ChatViewModel {
         client: ChatStreamClient = ChatStreamClient(),
         chatBackendConfig: ChatBackendConfig? = nil,
         ownerClientFactory: (@Sendable () async throws -> any ChatTurnClient)? = nil,
-        ownerWorkspace: URL = FileManager.default.homeDirectoryForCurrentUser,
+        ownerWorkspace: URL? = nil,
+        ownerEnvironment: [String: String] = ProcessInfo.processInfo.environment,
         tools: any ToolRegistry = EmptyToolRegistry(),
         toolDefaults: UserDefaults = .standard,
         sampling: SamplingConfig? = nil,
@@ -592,16 +615,15 @@ final class ChatViewModel {
         documentCache: DocumentContentCache = .shared,
         generatesTitles: Bool = true,
         persistsPrefixCache: Bool = true,
-        cloudAccount: CloudAccountModel? = nil,
-        cloudAnswers: (any CloudAnswering)? = nil
+        cloudAccount: CloudAccountModel? = nil
     ) {
         self.client = client
         self.cloudAccount = cloudAccount
-        self.cloudAnswers = cloudAnswers ?? cloudAccount.map { CloudChatClient(account: $0) }
         self.chatBackendConfig = chatBackendConfig ?? ChatBackendConfig()
         self.ownerClientFactory = ownerClientFactory
         self.ownerWorkspace = ownerWorkspace
-        self.ownerDeletions = OwnerConversationDeletion(url: persistsConversations ? OwnerConversationDeletion.companionURL(for: conversationStoreURL) : nil, clientProvider: ownerClientFactory ?? { try await ChatOwnerConnection.existingDeletionClient() })
+        self.ownerEnvironment = ownerEnvironment
+        self.ownerDeletions = OwnerConversationDeletion(url: persistsConversations ? OwnerConversationDeletion.companionURL(for: conversationStoreURL) : nil, clientProvider: ownerClientFactory ?? { try await ChatOwnerConnection.existingDeletionClient(environment: ownerEnvironment) })
         self.tools = tools
         self.toolDefaults = toolDefaults
         self.sampling = sampling
@@ -727,6 +749,8 @@ final class ChatViewModel {
                 conversation.folderChatScope = folderChatScope
                 conversation.folderChatTitle = folderChatTitle
                 conversation.cloudModel = cloudModelID
+                // One begun before the harness answered for the cloud moves over.
+                if isCloudChat { conversation.backend = .ownerV1 }
                 conversation.messages = messages
                 conversation.branches = branchedAway
                 conversation.activeLeafID = leaf
@@ -859,7 +883,8 @@ final class ChatViewModel {
     /// no other affordance. Adds one clause of its own — a turn the reader
     /// stopped is one they did not want more of.
     nonisolated static func settledTurn(_ messages: [ChatMessage]) -> SettledTurn? {
-        guard let last = messages.last,
+        // Sources and notices follow an answer without being part of it.
+        guard let last = messages.last(where: { $0.wireVisibility == .model }),
               last.role == .assistant,
               last.status == .complete,
               // ``finaliseCancellation`` marks a stopped turn this way.
@@ -1610,7 +1635,7 @@ final class ChatViewModel {
     /// kick off the streaming task. The text field clears immediately on
     /// the caller's side.
     var isOwnerBackedChat: Bool {
-        guard !isCloudChat else { return false }
+        guard !isCloudChat else { return true }
         if let conversation = conversations.first(where: { $0.id == activeConversationID }) {
             return conversation.backend == .ownerV1
         }
@@ -1635,7 +1660,7 @@ final class ChatViewModel {
             lastError = String(localized: "Folder chat uses saved folder passages. Remove attachments before sending.")
             return
         }
-        if isOwnerBackedChat && !chatBackendConfig.harnessEnabled {
+        if isOwnerBackedChat && !isCloudChat && !chatBackendConfig.harnessEnabled {
             lastError = "Turn on the experimental harness in Settings to continue this chat."
             return
         }
@@ -1774,7 +1799,9 @@ final class ChatViewModel {
             }
 
             if conversations.first(where: { $0.id == activeConversationID })?.backend == .ownerV1 {
-                await sendViaOwner(text: messages[placeholderIndex - 1].content, alias: alias, placeholderIndex: placeholderIndex, epoch: epoch)
+                // Read only now: a model that was just started brings its own limits.
+                let settings = ownerTurnSettings(global: globalInstruction, conversation: chatInstruction, memoryContext: memoryContext)
+                await sendViaOwner(text: messages[placeholderIndex - 1].content, alias: alias, settings: settings, placeholderIndex: placeholderIndex, epoch: epoch)
                 return
             }
             await self.runToolLoop(
@@ -1789,30 +1816,59 @@ final class ChatViewModel {
         }
     }
 
-    /// Answers the turn from the cloud. The request carries this conversation's
-    /// text and nothing else: no instructions, memories, tools or files.
+    /// Answers the turn from the cloud, through the same harness as a model on
+    /// this Mac. Custom instructions, memories, files and folders stay here.
     private func sendViaCloud(placeholderIndex: Int, epoch: Int) async {
-        let turns = messages.prefix(placeholderIndex).compactMap { message -> CloudChatClient.Turn? in
-            guard message.role == .user || message.role == .assistant,
-                  !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return .init(role: message.role.rawValue, content: message.content)
-        }
+        let placeholder = messages[placeholderIndex]
+        let askedUnder = cloudAccount?.identity
         var problem: CloudChatError?
-        _ = await runOneStream(
-            placeholderIndex: placeholderIndex,
-            request: ChatStreamClient.Request(alias: cloudModelID ?? "", messages: []),
-            wireCarriesAttachmentGrounding: false,
-            epoch: epoch,
-            answeredBy: { [weak self] onEvent in
-                do {
-                    guard let self, let answers = self.cloudAnswers else { throw CloudChatError.notAvailableYet }
-                    try await answers.send(turns, model: self.currentCloudModel(epoch: epoch), onEvent: onEvent)
-                } catch let error as CloudChatError {
-                    problem = error
-                    throw error
-                }
+        do {
+            let model = try await currentCloudModel(epoch: epoch)
+            guard let account = cloudAccount else { throw CloudChatError.notAvailableYet }
+            let identity = account.identity
+            func answer(renewing: Bool) async throws -> String? {
+                let credential = try await account.inferenceCredential(renewing: renewing, for: identity)
+                try Task.checkCancellation()
+                guard epoch == conversationEpoch else { throw CancellationError() }
+                var settings = OwnerChatSession.Settings()
+                settings.maxTokens = min(model.requestDefaults.maxTokens, settings.maxTokens)
+                settings.reasoningEffort = model.requestDefaults.reasoningEffort
+                settings.tools = ownerTools()
+                // Connectors can read this Mac, so they never answer to a cloud model.
+                settings.tools.connectors = []
+                settings.tools.approvedConnectors = []
+                return try await ownerTurn(
+                    text: messages[placeholderIndex - 1].content,
+                    target: .init(url: credential.baseURL, bearer: credential.apiKey, model: model.id, settings: settings, isCloud: true),
+                    placeholderIndex: placeholderIndex, epoch: epoch
+                )?.errorCode
             }
-        )
+            var code = try await answer(renewing: false)
+            if code == "cloud_key_rejected", epoch == conversationEpoch, !Task.isCancelled,
+               messages[placeholderIndex...].allSatisfy({ $0.content.isEmpty && $0.toolCalls?.isEmpty != false }) {
+                // The key ran out or was replaced, and nothing was answered or
+                // searched: one new key, then its answer stands.
+                messages.replaceSubrange(placeholderIndex..<messages.count, with: [placeholder])
+                treeShapeVersion += 1
+                code = try await answer(renewing: true)
+            }
+            problem = CloudChatError(harnessCode: code)
+        } catch where Self.isCancellation(error) {
+            guard epoch == conversationEpoch else { return }
+            finishStartupCancellation(placeholderIndex: placeholderIndex, epoch: epoch)
+            persistActive()
+            return
+        } catch {
+            guard epoch == conversationEpoch else { return }
+            problem = switch error {
+            case let error as CloudChatError: error
+            case let error as CloudAccountError: CloudChatError(error)
+            default: .temporary
+            }
+            failRow(placeholder.id, message: error.localizedDescription)
+            // Nothing the service or the account can fix.
+            if let rejection = error as? ChatOwnerTurnRejection { lastError = rejection.message }
+        }
         guard epoch == conversationEpoch else { return }
         let wasRefusedWhileSignedIn = problem == .signIn && cloudAccount?.account != nil
         if problem == .modelUnavailable || problem == .outOfCredit || wasRefusedWhileSignedIn {
@@ -1822,11 +1878,25 @@ final class ChatViewModel {
         // Still connected, so another sign-in would change nothing: offer to
         // try again instead of waiting for one that never comes.
         if wasRefusedWhileSignedIn, cloudAccount?.account != nil { problem = .temporary }
+        // Signed out by hand meanwhile. `.signIn` would send the message by
+        // itself under whichever account comes next, so leave it to a press.
+        if problem == .signIn, let cloudAccount, cloudAccount.identity != askedUnder,
+           cloudAccount.problem != .revoked {
+            problem = .temporary
+        }
         finishCloudTurn(placeholderIndex: placeholderIndex, problem: problem)
     }
 
-    /// The model this conversation uses, or the service's current default when
-    /// that one is no longer offered.
+    private func failRow(_ id: UUID, message: String) {
+        guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
+        var row = messages[index]
+        row.status = .failed
+        row.errorMessage = message
+        updateMessage(at: index, with: row)
+    }
+
+    /// The model this conversation was given. Never another one in its place:
+    /// that would send the text to, and charge for, something nobody picked.
     private func currentCloudModel(epoch: Int) async throws -> CloudModel {
         guard let cloudAccount else { throw CloudChatError.notAvailableYet }
         guard !cloudAccount.isOff else { throw CloudChatError.turnedOff }
@@ -1842,36 +1912,37 @@ final class ChatViewModel {
         }
         guard epoch == conversationEpoch else { throw CancellationError() }
         guard let account = cloudAccount.account else {
-            throw cloudAccount.problem.map(CloudChatClient.reason(for:)) ?? .signIn
+            throw cloudAccount.problem.map(CloudChatError.init) ?? .signIn
         }
-        guard let model = account.models.first(where: { $0.id == cloudModelID }) ?? account.defaultModel else {
+        guard let model = account.models.first(where: { $0.id == cloudModelID }) else {
             throw CloudChatError.modelUnavailable
         }
-        cloudModelID = model.id
         return model
     }
 
     private func finishCloudTurn(placeholderIndex: Int, problem: CloudChatError?) {
-        // The shared failure copy is about a model on this Mac.
-        lastError = nil
-        lastFailureKind = nil
-        lastFailureAlias = nil
-        if var row = currentMessage(index: placeholderIndex), row.status == .failed {
-            row.failureKind = nil
-            let hasOtherAnswers = siblings(of: row.id).count > 1
-            if row.content.isEmpty, !hasOtherAnswers {
+        // Its own rows only: an answer can come with tool and source rows.
+        let rows = messages[placeholderIndex...]
+        // An answer the person stopped is not a problem to offer help with.
+        let wasStopped = ownerStopRequested && problem == nil
+        if !wasStopped, let failed = rows.lastIndex(where: { $0.role == .assistant && $0.status == .failed }) {
+            let hasAnswer = rows.contains { !$0.content.isEmpty || $0.toolCalls?.isEmpty == false }
+            if !hasAnswer, siblings(of: messages[placeholderIndex].id).count <= 1 {
                 // Nothing arrived, so the message is simply still waiting.
-                messages.remove(at: placeholderIndex)
+                messages.removeSubrange(placeholderIndex...)
                 treeShapeVersion += 1
             } else {
-                row.errorMessage = row.content.isEmpty
-                    ? String(localized: "No answer arrived.")
-                    : String(localized: "The answer was interrupted.")
-                updateMessage(at: placeholderIndex, with: row)
+                var row = messages[failed]
+                row.failureKind = nil
+                row.errorMessage = hasAnswer
+                    ? String(localized: "The answer was interrupted.")
+                    : String(localized: "No answer arrived.")
+                updateMessage(at: failed, with: row)
             }
             cloudStop = (messages.last?.id, problem ?? .temporary, cloudAccount?.account?.credit.availableUSD)
         }
         isStreaming = false
+        persistActive()
         inflight = nil
     }
 
@@ -1890,7 +1961,36 @@ final class ChatViewModel {
         }
     }
 
-    private func sendViaOwner(text: String, alias: String, placeholderIndex: Int, epoch: Int) async {
+    /// The harness row this turn follows, read off the answers on screen.
+    private func ownerPosition(beforePlaceholder index: Int) -> OwnerChatSession.Position? {
+        guard messages.indices.contains(index - 1) else { return nil }
+        if let asked = messages[index - 1].ownerMessageID { return .init(message: asked, answersAgain: true) }
+        return .init(message: messages[..<(index - 1)].last { $0.ownerMessageID != nil }?.ownerMessageID ?? "", branched: !branchedAway.isEmpty)
+    }
+
+    /// Rows after the last one the harness stored, so it answers what is on screen.
+    /// Without any stored id that is the whole chat: one begun before the harness.
+    private func rowsOwnerNeverSaw(beforePlaceholder index: Int) throws -> [OwnerChatSession.Earlier] {
+        guard messages.indices.contains(index - 1), messages[index - 1].ownerMessageID == nil else { return [] }
+        let before = messages[..<(index - 1)]
+        let start = before.lastIndex { $0.ownerMessageID != nil }.map { $0 + 1 } ?? before.startIndex
+        // An answer may quote a passage found turns ago, so one marks them all.
+        let quotesFiles = liveTree().contains { $0.ownerSource?.sourceID.hasPrefix("local-search:") == true }
+        return try before[start...].filter {
+            ($0.role == .user || $0.role == .assistant) && $0.wireVisibility == .model
+        }.map {
+            .init(role: $0.role, text: String($0.content.prefix(200_000)), attachments: $0.role == .user ? try Self.ownerUploads($0) : [], localOnly: quotesFiles)
+        }.filter { !$0.attachments.isEmpty || !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.suffix(4096)
+    }
+
+    private static func ownerUploads(_ message: ChatMessage) throws -> [OwnerChatSession.Upload] {
+        try message.imageAttachments.enumerated().map { try $1.ownerUpload(index: $0 + 1) }
+            + message.fileAttachments.map { file in
+                (name: file.kind == .txt || file.kind == .csv ? file.filename : file.filename + ".txt", data: Data(file.extractedText.utf8))
+            }
+    }
+
+    private func sendViaOwner(text: String, alias: String, settings: OwnerChatSession.Settings, placeholderIndex: Int, epoch: Int) async {
         chatBackendConfig.onDisabled = { [weak self] in
             guard let self else { return }
             self.cancelInflightWork()
@@ -1900,79 +2000,27 @@ final class ChatViewModel {
             self.isStreaming = false
             self.discardOwnerSessions()
         }
-        let conversationID = activeConversationID
-        let placeholder = messages[placeholderIndex]
+        let id = messages[placeholderIndex].id
+        let target = OwnerChatSession.Target(url: server.map { ChatStreamClient.loopbackURL(port: $0.activePort) } ?? client.baseURL, bearer: server?.activeBearer, model: alias, settings: settings)
         do {
-            let session: OwnerChatSession
-            if let existing = ownerSessions[conversationID] { session = existing }
-            else {
-                let storedID = conversations.first(where: { $0.id == conversationID })?.ownerConversationID
-                var newConnection: ChatOwnerConnection?
-                if let ownerClientFactory {
-                    session = OwnerChatSession(client: try await ownerClientFactory(), conversationID: storedID, workspace: ownerWorkspace)
-                } else {
-                    guard let connection = try await ChatOwnerConnection.connectIfEnabled(backend: .ownerV1) else { throw ChatOwnerConnectionError.ownerUnavailable }
-                    newConnection = connection
-                    session = OwnerChatSession(connection: connection, conversationID: storedID, workspace: ownerWorkspace)
-                }
-                guard epoch == conversationEpoch else { await newConnection?.close(); return }
-                if Task.isCancelled { await newConnection?.close(); finishStartupCancellation(placeholderIndex: placeholderIndex, epoch: epoch); persistActive(); return }
-                if let newConnection { ownerConnections[conversationID] = newConnection }
-                ownerSessions[conversationID] = session
-            }
-            let target = OwnerChatSession.Target(url: server.map { ChatStreamClient.loopbackURL(port: $0.activePort) } ?? client.baseURL, bearer: server?.activeBearer, model: alias)
-            let userFiles = messages.indices.contains(placeholderIndex - 1) ? messages[placeholderIndex - 1].fileAttachments : []
-            let userImages = messages.indices.contains(placeholderIndex - 1) ? messages[placeholderIndex - 1].imageAttachments : []
-            let images = try userImages.enumerated().map { index, image in
-                try image.ownerUpload(index: index + 1)
-            }
-            let attachments = images + userFiles.map { file in
-                (name: file.kind == .txt || file.kind == .csv ? file.filename : file.filename + ".txt", data: Data(file.extractedText.utf8))
-            }
-            ownerDeletions.scheduleRetry()
-            try await session.submit(text: text, target: target, attachments: attachments, localSearch: folderChatScope, onAuthority: { [weak self] id, store, turn in
-                try await self?.captureOwnerAuthority(localID: conversationID, ownerID: id, store: store, turn: turn)
-            })
-            if Task.isCancelled { try? await session.stop() }
-            let snapshots = await session.snapshots()
-            if let index = conversations.firstIndex(where: { $0.id == conversationID }) {
-                conversations[index].ownerConversationID = await session.ownerConversationID()
-                saveConversations()
-            }
-            var completedGeneration: (CompletedGenerationReader, UUID)?
-            for await snapshot in snapshots {
-                guard !Task.isCancelled, epoch == conversationEpoch else { break }
-                guard let projection = snapshot.projection else { continue }
-                ownerApprovals = ownerProjectionApprovals(projection, unavailable: snapshot.unavailablePermissions)
-                var rows = ownerProjectionMessages(projection, assistantID: placeholder.id, createdAt: placeholder.createdAt)
-                if case .failed(let message) = snapshot.state { rows[0].status = .failed; rows[0].errorMessage = message }
-                rows[0].parentID = placeholder.parentID
-                for i in rows.indices.dropFirst() { rows[i].parentID = rows[i - 1].id }
-                guard let index = messages.firstIndex(where: { $0.id == placeholder.id }) else { break }
-                messages.replaceSubrange(index..<messages.count, with: rows)
-                treeShapeVersion += 1
-                if snapshot.state == .finished {
-                    if !Task.isCancelled,
-                       let reply = rows.last(where: { $0.role == .assistant && $0.status == .complete && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
-                        noteSuccessfulReply(reply.content)
-                    }
-                    if let row = rows.last(where: { $0.role == .assistant && $0.status == .complete && !$0.content.isEmpty }),
-                       let reader = await session.completedGenerationReader() { completedGeneration = (reader, row.id) }
-                    break
-                }
-                if case .failed = snapshot.state { break }
+            let terminal: ChatWireTurnTerminal?
+            do {
+                terminal = try await ownerTurn(text: text, target: target, placeholderIndex: placeholderIndex, epoch: epoch)
+            } catch ChatTurnClientError.http(status: 404) where !persistsConversations && epoch == conversationEpoch {
+                // Only the process knew this chat and it was replaced. What is
+                // on screen is complete, so a new one continues from that.
+                forgetOwnerConversation()
+                terminal = try await ownerTurn(text: text, target: target, placeholderIndex: placeholderIndex, epoch: epoch)
             }
             guard epoch == conversationEpoch else { return }
-            if Task.isCancelled, let index = messages.firstIndex(where: { $0.id == placeholder.id }) {
-                var row = messages[index]; Self.finaliseCancellation(message: &row); updateMessage(at: index, with: row)
-            }
-            isStreaming = false
-            persistActive()
-            if let (reader, rowID) = completedGeneration {
-                Task { [weak self] in
-                    guard let saved = await reader.read() else { return }
-                    self?.applyCompletedGeneration(saved, conversationID: conversationID, ownerConversationID: reader.conversationID, rowID: rowID)
-                }
+            if terminal?.outcome == .error, let kind = ownerFailureKind(terminal?.errorCode) {
+                lastFailureKind = kind
+                lastFailureAlias = alias
+                lastError = ownerFailureMessage(terminal?.errorCode, alias: alias)
+            } else if terminal?.outcome == .completed, messages.last(where: { $0.role == .assistant })?.content.isEmpty == false {
+                // Same signal as the built-in loop: an image counts on its own.
+                if messages[..<placeholderIndex].contains(where: { !$0.imageAttachments.isEmpty }) { onImageReplyDelivered() }
+                else { onProductValueDelivered(.chatReply) }
             }
         } catch {
             guard epoch == conversationEpoch else { return }
@@ -1981,11 +2029,159 @@ final class ChatViewModel {
                 persistActive()
                 return
             }
-            if let index = messages.firstIndex(where: { $0.id == placeholder.id }) {
-                var row = messages[index]; row.status = .failed; row.errorMessage = error.localizedDescription; updateMessage(at: index, with: row)
+            failRow(id, message: error.localizedDescription)
+        }
+        isStreaming = false
+        persistActive()
+    }
+
+    private func forgetOwnerConversation() {
+        discardOwnerSessions()
+        for index in messages.indices { messages[index].ownerMessageID = nil }
+        for index in branchedAway.indices { branchedAway[index].ownerMessageID = nil }
+        if let index = conversations.firstIndex(where: { $0.id == activeConversationID }) {
+            conversations[index].ownerConversationID = nil
+            conversations[index].ownerStoreUUID = nil
+            conversations[index].ownerTurnID = nil
+        }
+    }
+
+    /// Runs one harness turn and shows it as it arrives. The caller settles it.
+    @discardableResult
+    private func ownerTurn(text: String, target: OwnerChatSession.Target, placeholderIndex: Int, epoch: Int) async throws -> ChatWireTurnTerminal? {
+        let conversationID = activeConversationID
+        let placeholder = messages[placeholderIndex]
+        let session: OwnerChatSession
+        if let existing = ownerSessions[conversationID] { session = existing }
+        else {
+            let storedID = conversations.first(where: { $0.id == conversationID })?.ownerConversationID
+            var newConnection: ChatOwnerConnection?
+            if let ownerClientFactory {
+                session = OwnerChatSession(client: try await ownerClientFactory(), conversationID: storedID, workspace: ownerWorkspace)
+            } else {
+                guard let connection = try await ChatOwnerConnection.connectIfEnabled(backend: .ownerV1, environment: ownerEnvironment) else { throw ChatOwnerConnectionError.ownerUnavailable }
+                newConnection = connection
+                session = OwnerChatSession(connection: connection, conversationID: storedID, workspace: ownerWorkspace)
             }
-            isStreaming = false
-            persistActive()
+            guard epoch == conversationEpoch else { await newConnection?.close(); return nil }
+            if Task.isCancelled { await newConnection?.close(); throw CancellationError() }
+            if let newConnection { ownerConnections[conversationID] = newConnection }
+            ownerSessions[conversationID] = session
+        }
+        let position = ownerPosition(beforePlaceholder: placeholderIndex)
+        // A question asked again keeps the attachments it was first sent with.
+        let attachments = messages.indices.contains(placeholderIndex - 1) && position?.answersAgain != true
+            ? try Self.ownerUploads(messages[placeholderIndex - 1]) : []
+        let earlier = try rowsOwnerNeverSaw(beforePlaceholder: placeholderIndex)
+        ownerDeletions.scheduleRetry()
+        ownerTurnIsRunning = true
+        ownerStopRequested = false
+        defer { ownerTurnIsRunning = false }
+        try await session.submit(text: text, target: target, position: position, earlier: earlier, attachments: attachments, localSearch: folderChatScope, onAuthority: { [weak self] id, store, turn in
+            try await self?.captureOwnerAuthority(localID: conversationID, ownerID: id, store: store, turn: turn)
+        })
+        if Task.isCancelled || ownerStopRequested { try? await session.stop() }
+        let snapshots = await session.snapshots()
+        if let index = conversations.firstIndex(where: { $0.id == conversationID }) {
+            conversations[index].ownerConversationID = await session.ownerConversationID()
+            saveConversations()
+        }
+        var terminal: ChatWireTurnTerminal?
+        // Timed from the last tool result, so tools never count as typing speed.
+        var stepStart = client.now()
+        var firstTokenAt: ContinuousClock.Instant?
+        let voiceOverActive = NSWorkspace.shared.isVoiceOverEnabled
+        var announcer = AssistantStreamAnnouncer()
+        var completedGeneration: (CompletedGenerationReader, UUID)?
+        for await snapshot in snapshots {
+            guard !Task.isCancelled, epoch == conversationEpoch else { break }
+            guard let projection = snapshot.projection else { continue }
+            terminal = projection.terminal
+            let approvals = ownerProjectionApprovals(projection, unavailable: snapshot.unavailablePermissions, answered: snapshot.answeredPermissions)
+            if approvals != ownerApprovals {
+                ownerApprovals = approvals
+                // "Always allow" also covers what the same answer asks next.
+                for approval in approvals.values where !approval.unavailable && isAlwaysAllowed(approval) {
+                    resolveOwnerPermission(opID: approval.opID, allow: true)
+                }
+            }
+            var rows = ownerProjectionMessages(projection, thinking: snapshot.thinking, assistantID: placeholder.id, createdAt: placeholder.createdAt)
+            if case .failed(let message) = snapshot.state { rows[0].status = .failed; rows[0].errorMessage = message }
+            rows[0].parentID = placeholder.parentID
+            for i in rows.indices.dropFirst() { rows[i].parentID = rows[i - 1].id }
+            guard let index = messages.firstIndex(where: { $0.id == placeholder.id }) else { break }
+            let text = rows.last { $0.role == .assistant }?.content ?? ""
+            if !text.isEmpty || snapshot.thinking[projection.parts.count] != nil {
+                if firstTokenAt == nil { firstTokenAt = client.now() }
+            } else if case .tool = projection.parts.last {
+                (stepStart, firstTokenAt) = (client.now(), nil)
+            }
+            let completed = snapshot.state == .finished && terminal?.outcome == .completed
+            if completed, let last = rows.lastIndex(where: { $0.role == .assistant && !$0.content.isEmpty }) {
+                rows[last].stats = MessageStats(
+                    elapsedSeconds: stepStart.duration(to: client.now()).seconds, charCount: text.count,
+                    promptTokens: projection.usage.requests == 1 ? projection.usage.inputTokens : nil,
+                    completionTokens: projection.usage.requests == 1 ? projection.usage.outputTokens : nil,
+                    timeToFirstTokenSeconds: firstTokenAt.map { stepStart.duration(to: $0).seconds },
+                    reasoningEmitted: !rows[last].reasoning.isEmpty
+                )
+            }
+            showOwnerRows(rows, at: index)
+            if let asked = projection.started?.messageID, index > 0, messages[index - 1].ownerMessageID != asked { messages[index - 1].ownerMessageID = asked }
+            if voiceOverActive {
+                let cue = terminal == nil
+                    ? announcer.firstTokenCue(fullContent: text) ?? announcer.onDelta(fullContent: text, now: Date())
+                    : announcer.onTerminal(terminal?.outcome == .completed ? .complete : .failed, errorMessage: rows.last { $0.role == .assistant }?.errorMessage)
+                if let cue { VoiceOverAnnouncer.announce(cue) }
+            }
+            if snapshot.state == .finished {
+                if completed, !Task.isCancelled,
+                   let reply = rows.last(where: { $0.role == .assistant && $0.status == .complete && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                    noteSuccessfulReply(reply.content)
+                }
+                if completed, let row = rows.last(where: { $0.role == .assistant && $0.status == .complete && !$0.content.isEmpty }),
+                   let reader = await session.completedGenerationReader() { completedGeneration = (reader, row.id) }
+                break
+            }
+            if case .failed = snapshot.state { break }
+        }
+        guard epoch == conversationEpoch else { return nil }
+        if Task.isCancelled, let index = messages.firstIndex(where: { $0.id == placeholder.id }) {
+            settleStoppedRows(from: index)
+        }
+        if let (reader, rowID) = completedGeneration {
+            Task { [weak self] in
+                guard let saved = await reader.read() else { return }
+                self?.applyCompletedGeneration(saved, conversationID: conversationID, ownerConversationID: reader.conversationID, rowID: rowID)
+            }
+        }
+        return terminal
+    }
+
+    /// A streamed word that only lengthens the newest row must not redraw the
+    /// whole transcript, so rows are replaced only when their number changes.
+    private func showOwnerRows(_ rows: [ChatMessage], at index: Int) {
+        guard messages[index...].map(\.id) == rows.map(\.id) else {
+            messages.replaceSubrange(index..., with: rows)
+            treeShapeVersion += 1
+            return
+        }
+        for (offset, row) in rows.enumerated() where messages[index + offset] != row {
+            updateMessage(at: index + offset, with: row)
+        }
+    }
+
+    /// An answer can span text, tool and source rows: none may keep running.
+    /// Finished tool calls stay, and only the last answer row says it was stopped.
+    private func settleStoppedRows(from start: Int) {
+        let last = messages[start...].lastIndex { $0.role == .assistant }
+        for index in start..<messages.count where index == last || messages[index].status == .streaming {
+            var row = messages[index]
+            let finished = row.toolCalls?.allSatisfy { call in
+                messages[start...].contains { $0.toolCallID == call.id && $0.status != .streaming }
+            } ?? false
+            if index == last, !finished { Self.finaliseCancellation(message: &row) } else { row.status = .complete; row.errorMessage = nil }
+            updateMessage(at: index, with: row)
         }
     }
 
@@ -2011,10 +2207,78 @@ final class ChatViewModel {
         }
     }
 
+    func _testingForgetOwnerMessageIDs() { for index in messages.indices { messages[index].ownerMessageID = nil } }
     var _testingOwnerSessionCount: Int { ownerSessions.count }
 
     func _testingOwnerProjection() async -> ChatTurnProjection? {
         await ownerSessions[activeConversationID]?.snapshot().projection
+    }
+
+    /// The same instruction layers and sampling the built-in loop sends.
+    private func ownerTurnSettings(global: String, conversation: String, memoryContext: String?) -> OwnerChatSession.Settings {
+        var settings = OwnerChatSession.Settings()
+        settings.tools = ownerTools()
+        settings.instructions = Self.normalizedInstruction(Self.effectiveSystemPrompt(
+            baseInstruction: nil, dateContext: "", memoryContext: memoryContext,
+            global: global, conversation: conversation
+        ))
+        guard let sampling = sampling?.resolved(toolsEnabled: true) else { return settings }
+        settings.thinking = sampling.enableThinking
+        settings.temperature = sampling.temperature
+        settings.topP = sampling.topP
+        // Until someone picks a limit the harness keeps its own, which leaves
+        // room for thinking and tool rounds even before the model's profile is read.
+        if let limit = self.sampling?.chosenMaxTokens { settings.maxTokens = limit }
+        // Left out until the person moves it, so the model's own default applies.
+        settings.repetitionPenalty = sampling.repetitionPenaltyIsImplicitDefault ? nil : sampling.repetitionPenalty
+        return settings
+    }
+
+    /// The tool switches, page approval, search service and connectors in
+    /// Settings, under the names the harness uses.
+    private func ownerTools() -> OwnerChatSession.Tools {
+        let harnessNames = ["web_search": "web_search", "browse": "web_fetch", "weather": "weather", "read_document": "read_attachment"]
+        var result = OwnerChatSession.Tools()
+        result.disabled = disabledTools.compactMap { harnessNames[$0] }.sorted()
+        guard let registry = tools as? CompositeToolRegistry else { return result }
+        result.askBeforeFetch = registry.builtin.browseApproval.mode == .ask
+        let search = registry.builtin.webSearch
+        result.searchProvider = search.provider.rawValue
+        result.searchKey = search.apiKey(for: search.provider)
+        result.connectors = registry.mcp.definitions.map(\.function.name).sorted()
+        result.approvedConnectors = result.connectors.filter(registry.mcp.approval.isGranted)
+        return result
+    }
+
+    enum StandingApproval { case webPages, connectorTool }
+
+    /// What "Always allow" would cover. Nil when each request needs its own answer.
+    func standingApproval(for approval: OwnerApproval) -> StandingApproval? {
+        guard let registry = tools as? CompositeToolRegistry else { return nil }
+        if approval.tool == "web_fetch" { return .webPages }
+        return registry.mcp.definitions.contains { $0.function.name == approval.tool } ? .connectorTool : nil
+    }
+
+    private func isAlwaysAllowed(_ approval: OwnerApproval) -> Bool {
+        guard let registry = tools as? CompositeToolRegistry else { return false }
+        return switch standingApproval(for: approval) {
+        case .webPages: registry.builtin.browseApproval.mode == .autoApproveAll
+        case .connectorTool: registry.mcp.approval.isGranted(approval.tool)
+        case nil: false
+        }
+    }
+
+    /// Keeps the same setting the Settings window shows, then allows this request.
+    func alwaysAllowOwnerTool(_ approval: OwnerApproval) {
+        guard let registry = tools as? CompositeToolRegistry else { return }
+        switch standingApproval(for: approval) {
+        case .webPages: registry.builtin.browseApproval.mode = .autoApproveAll
+        case .connectorTool: registry.mcp.approval.grant(approval.tool)
+        case nil: return
+        }
+        for waiting in ownerApprovals.values where !waiting.unavailable && isAlwaysAllowed(waiting) {
+            resolveOwnerPermission(opID: waiting.opID, allow: true)
+        }
     }
 
     func resolveOwnerPermission(opID: String, allow: Bool) {
@@ -2027,7 +2291,7 @@ final class ChatViewModel {
                 if case OwnerChatSession.SessionError.permissionUnavailable = error { return }
                 let snapshot = await session.snapshot()
                 guard id == activeConversationID, !snapshot.unavailablePermissions.contains(opID) else { return }
-                lastError = "Couldn't send your approval — try again."
+                lastError = String(localized: "Couldn't send your answer. Try again.")
             }
         }
     }
@@ -2195,13 +2459,16 @@ final class ChatViewModel {
     /// has produced so far. The placeholder transitions to ``.complete``
     /// with whatever bytes already arrived.
     func stop() {
-        if let session = ownerSessions[activeConversationID] {
+        // Before the harness has the turn (a model loading, a key on its way)
+        // there is only this task to cancel.
+        if ownerTurnIsRunning, let session = ownerSessions[activeConversationID] {
             let id = activeConversationID
+            ownerStopRequested = true
             Task {
                 do { try await session.stop() }
                 catch {
                     guard id == activeConversationID else { return }
-                    lastError = "Couldn't confirm the stop — the harness may still be running this turn."
+                    lastError = String(localized: "Couldn't confirm the stop. The answer may still be running.")
                 }
             }
             return
@@ -2824,7 +3091,6 @@ final class ChatViewModel {
         alias: String,
         supportsImageInput: Bool? = nil
     ) -> Bool {
-        guard !isOwnerBackedChat else { return false }
         guard !isStreaming else { return false }
         guard let idx = messages.firstIndex(where: { $0.id == id && $0.role == .user }) else { return false }
         let imageAttachments = messages[idx].imageAttachments
@@ -2857,7 +3123,7 @@ final class ChatViewModel {
         alias: String,
         supportsImageInput: Bool? = nil
     ) {
-        guard !isOwnerBackedChat, !isStreaming, messages.indices.contains(userIndex) else { return }
+        guard !isStreaming, messages.indices.contains(userIndex) else { return }
         let userMessage = messages[userIndex]
         guard !userMessage.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !userMessage.imageAttachments.isEmpty
@@ -2901,7 +3167,6 @@ final class ChatViewModel {
         alias: String,
         supportsImageInput: Bool? = nil
     ) -> Bool {
-        guard !isOwnerBackedChat else { return false }
         guard !isStreaming else { return false }
         guard let assistantIndex = messages.firstIndex(where: {
             $0.id == id && $0.role == .assistant
@@ -2976,7 +3241,6 @@ final class ChatViewModel {
     /// are — exactly what the `‹ 2/3 ›` control renders. ``nil`` when the
     /// turn has no alternatives.
     func branchPosition(of id: UUID) -> (index: Int, count: Int)? {
-        guard !isOwnerBackedChat else { return nil }
         let tree = treeSnapshot()
         guard let anchor = branchAnchor(for: id, in: tree) else { return nil }
         let group = tree.childGroup(of: anchor.parentID)
@@ -2994,7 +3258,6 @@ final class ChatViewModel {
     /// wrong branch. The UI disables the control for the same reason.
     @discardableResult
     func selectBranch(at offset: Int, forSiblingOf id: UUID) -> Bool {
-        guard !isOwnerBackedChat else { return false }
         guard !isStreaming else { return false }
         let snapshot = treeSnapshot()
         // Resolve to the fork this row belongs to before indexing, so a tool
@@ -3142,7 +3405,6 @@ final class ChatViewModel {
     /// model. Surfaces a friendly error and bails without dropping the
     /// transcript tail if the new model fails to load.
     func regenerateLast(usingAlias newAlias: String) async {
-        guard !isOwnerBackedChat else { return }
         guard !isStreaming else { return }
         let trimmed = ModelReference.normalized(newAlias)
         guard !trimmed.isEmpty else { return }
@@ -4369,9 +4631,7 @@ Your previous draft refused the question by claiming you lack real-time access o
         // wire body. codex caught that a stored property would be read by
         // whichever stream happens to finish last.
         wireCarriesAttachmentGrounding: Bool,
-        epoch: Int,
-        // Who answers instead of the model on this Mac.
-        answeredBy: ((@escaping @MainActor (ChatStreamClient.Event) -> Void) async throws -> Void)? = nil
+        epoch: Int
     ) async -> StreamOutcome {
         var current = currentMessage(index: placeholderIndex)
             ?? ChatMessage(role: .assistant, status: .streaming)
@@ -4416,7 +4676,9 @@ Your previous draft refused the question by claiming you lack real-time access o
             // every chat request. ``server.activeBearer`` rotates
             // each ServerManager.start() and clears on stop/crash,
             // so a stale leaked token is bounded to the live session.
-            let onEvent: @MainActor (ChatStreamClient.Event) -> Void = { [weak self] event in
+            // Passed directly: through a constant, the optimized build drops every
+            // write to `current` and the answer never appears.
+            try await client.send(request, bearerToken: server?.activeBearer) { [weak self] event in
                 guard let self else { return }
                 switch event {
                 case .firstToken(let at):
@@ -4635,11 +4897,6 @@ Your previous draft refused the question by claiming you lack real-time access o
                     }
                 }
                 self.writeStreamMessage(at: placeholderIndex, epoch: epoch, current)
-            }
-            if let answeredBy {
-                try await answeredBy(onEvent)
-            } else {
-                try await client.send(request, bearerToken: server?.activeBearer, onEvent: onEvent)
             }
         } catch where Self.isCancellation(error) {
             applyImageDeliveryEvent(

@@ -135,7 +135,9 @@ FFMPEG_BUILD_JOBS="${FFMPEG_BUILD_JOBS:-4}"
 # Re-locked at 217 on 2026-12-28: PyTorch and torchvision are no longer bundled.
 # The 17 removed Mach-Os (234 measured before) were all theirs; nothing new is signed.
 # Re-locked at 206 on 2026-12-28: matplotlib's 11 extension modules are gone too.
-MACHO_BASELINE_COUNT="${MACHO_BASELINE_COUNT:-206}"
+# Re-locked at 205 on 2027-01-01: hf_transfer's extension module is gone.
+# Re-locked at 105 on 2027-01-01: SciPy's 100 native libraries are gone.
+MACHO_BASELINE_COUNT="${MACHO_BASELINE_COUNT:-105}"
 # Allow modest drift without blocking — wheel updates sometimes shift
 # 1-2 .so files. Bigger drift means a new dependency, needs review.
 # Kept at 5 across the 51 → 77 baseline rebase to give Pillow and
@@ -259,6 +261,8 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE/bin"
 mkdir -p "$STAGE/licenses"
 cp "$PYOBJC_LICENSE" "$STAGE/licenses/PyObjC-MIT.txt"
+# Other packages published without their license text.
+cp "${REPO_ROOT}/licenses/"{logfire-MIT,mflux-MIT,Apache-2.0}.txt "$STAGE/licenses/"
 
 # ----- step 1: embedded python interpreter -----------------------------
 
@@ -443,15 +447,26 @@ policy = runpy.run_path(str(pathlib.Path(sys.argv[1]) / "rapid_mlx/speculative/t
 print(f"tensorfold @ git+{policy['SUPPORTED_RUNTIME_URL']}@{policy['SUPPORTED_REVISION']}")
 PY
 )"
+# Build both with the locked setuptools and wheel. By default pip downloads the
+# newest ones, unchecked, for every source build. They stay out of the bundle.
+BUILD_TOOLS="$(mktemp -d -t rapid-build-tools.XXXXXX)"
 "$STAGE/python/bin/python3.12" -m pip install \
+    --target "$BUILD_TOOLS" \
+    --only-binary=:all: \
+    --require-hashes \
+    --constraint "$RAPID_MLX_SOURCE/config/release-build-requirements.txt" \
+    $(grep -oE '^(setuptools|wheel)==[0-9.]+' "$RAPID_MLX_SOURCE/config/release-build-requirements.txt")
+PYTHONPATH="$BUILD_TOOLS" "$STAGE/python/bin/python3.12" -m pip install \
     --target "$STAGE/site-packages" \
     --no-warn-script-location \
     --no-compile \
     --upgrade \
+    --no-build-isolation \
     --constraint "$SIDECAR_CONSTRAINTS" \
     --no-deps \
     "${RAPID_MLX_INSTALL_TARGET}[audio-desktop,computer-use]" \
     "$TENSORFOLD_RUNTIME_SPEC"
+rm -rf "$BUILD_TOOLS"
 
 # Verify the locked MLX pair targets the minimum supported macOS.
 MLX_VERSION="$(PYTHONPATH="$STAGE/site-packages" \
@@ -552,6 +567,23 @@ rm -rf \
     "$STAGE/site-packages/"kiwisolver-*.dist-info \
     "$STAGE/site-packages/cycler" \
     "$STAGE/site-packages/"cycler-*.dist-info
+# Installed because another package declares them, imported by nothing the app
+# runs (~9 MB): hf_transfer (mflux declares it, huggingface_hub no longer uses
+# it), setuptools (only builds C extensions; its .pth file also ran at every
+# start) and what matplotlib leaves behind.
+rm -rf \
+    "$STAGE/site-packages/hf_transfer" \
+    "$STAGE/site-packages/"hf_transfer-*.dist-info \
+    "$STAGE/site-packages/setuptools" \
+    "$STAGE/site-packages/"setuptools-*.dist-info \
+    "$STAGE/site-packages/_distutils_hack" \
+    "$STAGE/site-packages/distutils-precedence.pth" \
+    "$STAGE/site-packages/pyparsing" \
+    "$STAGE/site-packages/"pyparsing-*.dist-info \
+    "$STAGE/site-packages/dateutil" \
+    "$STAGE/site-packages/"python_dateutil-*.dist-info \
+    "$STAGE/site-packages/six.py" \
+    "$STAGE/site-packages/"six-*.dist-info
 # transformers decides that an image-processing module needs torchvision when
 # its source merely mentions "TorchvisionBackend". That also hides the
 # AutoImageProcessor entry point and the PIL-only SmolVLM / Idefics processors,
@@ -693,7 +725,7 @@ PY
 PYTHONPATH="$STAGE/site-packages" PYTHONNOUSERSITE=1 \
     "$STAGE/python/bin/python3.12" -s \
     "$REPO_ROOT/scripts/check-sidecar-distributions.py" \
-    "$STAGE/site-packages"
+    "$STAGE/site-packages" --notices "$STAGE/licenses"
 
 # ----- step 3: strip dev / unused artifacts ----------------------------
 
@@ -770,13 +802,12 @@ find "$STAGE" -type d -name __pycache__ -prune -exec rm -rf {} +
 # step trims ~80 MB of code we never load at runtime.
 #
 # Two safe drops:
-#   1. transformers/models/*/modeling_*.py — our inference path goes
-#      through mlx-lm's own model classes; we never instantiate
-#      transformers' AutoModel/PreTrainedModel (PyTorch is not bundled;
-#      the build smoke imports every advertised vision/image/video lane
-#      after this trim). We DO still need the
-#      tokenizer + config dispatch in transformers/models/auto/, so
-#      that path is pruned out of the find.
+#   1. transformers/models/*/modeling_*.py — PyTorch model classes. PyTorch
+#      is not bundled, so none of them can be imported, whichever family
+#      they belong to. transformers/models/auto/ stays: it holds the
+#      tokenizer + config dispatch we do need. modular_*.py go too: they
+#      are what the other files are generated from, and transformers' lazy
+#      loader skips them.
 #   2. image_processing_*.py + feature_extraction_*.py — historically
 #      treated as text-only-sidecar dead code. NO LONGER TRUE: as of
 #      v0.7.41 the bundled rapid-mlx ships multimodal aliases
@@ -792,11 +823,11 @@ find "$STAGE" -type d -name __pycache__ -prune -exec rm -rf {} +
 # `Application startup failed`. Same shape for qwen3-vl.
 #
 # Fix: build an allowlist of transformers/models/<dir>/ subtrees to
-# PRESERVE at trim time by enumerating mlx-vlm's bundled model dirs
+# PRESERVE their processors by enumerating mlx-vlm's bundled model dirs
 # at $STAGE/site-packages/mlx_vlm/models/. Any transformers/models/
-# subdir whose basename matches an mlx-vlm model dir is held back
-# from both deletes. The allowlist is regenerated each build, so
-# a future v0.7.42 that adds another VLM family to mlx-vlm
+# subdir whose basename matches an mlx-vlm model dir keeps its image
+# processors and feature extractors. The allowlist is regenerated each
+# build, so a future v0.7.42 that adds another VLM family to mlx-vlm
 # automatically picks up the new dir with no script edit.
 #
 # Edge cases handled below:
@@ -828,7 +859,7 @@ echo "==> mlx-vlm bundled model dirs: ${#VLM_DIRS[@]}"
 
 # Compose the find -path ... -prune args once. Each preserved dir
 # contributes ` -o -path "*/transformers/models/<dir>/*" -prune` so the
-# two finds below both honour the allowlist. `auto/` stays pruned for
+# media-processor find below honours the allowlist. `auto/` stays pruned for
 # the same reason as before (tokenizer/config dispatch we DO need).
 #
 # Note on array under `set -u`: the script enables `set -u` at top.
@@ -844,11 +875,12 @@ if (( ${#VLM_DIRS[@]} > 0 )); then
     done
 fi
 
-echo "==> trimming transformers PyTorch model implementations (preserving multimodal allowlist)"
-find "$STAGE/site-packages/transformers/models" \
-    "${PRUNE_ARGS[@]}" -o \
-    -name "modeling_*.py" -not -name "modeling_tf_*" -not -name "modeling_flax_*" \
+echo "==> trimming transformers PyTorch model implementations and their templates"
+find "$STAGE/site-packages/transformers/models" -type f \
+    \( -name "modeling_*.py" -o -name "modular_*.py" \) \
+    -not -path "*/transformers/models/auto/*" \
     -print -delete
+echo "==> trimming transformers media processors (preserving multimodal allowlist)"
 find "$STAGE/site-packages/transformers/models" \
     "${PRUNE_ARGS[@]}" -o \
     \( -name "image_processing_*.py" -o -name "feature_extraction_*.py" \) \
@@ -864,12 +896,7 @@ rm -rf \
 # they carry no Mach-Os (verified: pure .py + data fixtures).
 find "$STAGE/site-packages/numpy" -type d -name tests -prune -exec rm -rf {} + 2>/dev/null || true
 
-# Audio adds SciPy and mlx-audio, whose wheels include ~23 MB of their own
-# unit suites. Runtime never imports those suites. Keep
-# numpy.testing._private.extbuild above, however: SciPy 1.18's Array API
-# compatibility bootstrap clones NumPy's public attributes and imports
-# numpy.testing while `from scipy import signal` initializes.
-find "$STAGE/site-packages/scipy" -type d -name tests -prune -exec rm -rf {} + 2>/dev/null || true
+# Runtime never imports mlx-audio's own unit suites either.
 find "$STAGE/site-packages/mlx_audio" -type d -name tests -prune -exec rm -rf {} + 2>/dev/null || true
 
 # pyobjc-core wheels include their upstream extension test bundle and dSYM
@@ -879,23 +906,44 @@ find "$STAGE/site-packages/mlx_audio" -type d -name tests -prune -exec rm -rf {}
 rm -rf "$STAGE/site-packages/PyObjCTest"
 find "$STAGE/site-packages" -type d -name '*.dSYM' -prune -exec rm -rf {} +
 
-# The desktop Audio surface uses scipy.signal for input resampling. Speech WAV
-# output uses the standard-library `wave` writer, so scipy.io is not required.
-# SciPy's
-# signal import closure covers _lib/_external plus constants, fft, integrate,
-# interpolate, linalg, ndimage, optimize, sparse, spatial, special, and stats;
-# the subpackages below remain outside that closure (verified in the bundled
-# interpreter) and are not referenced anywhere in mlx_audio. Removing them
-# saves several MB and their native extensions while keeping the resampler
-# under the build smoke below.
-rm -rf \
-    "$STAGE/site-packages/scipy/cluster" \
-    "$STAGE/site-packages/scipy/datasets" \
-    "$STAGE/site-packages/scipy/differentiate" \
-    "$STAGE/site-packages/scipy/fftpack" \
-    "$STAGE/site-packages/scipy/io" \
-    "$STAGE/site-packages/scipy/misc" \
-    "$STAGE/site-packages/scipy/odr"
+# Speech recognition and Phi-4 multimodal use SciPy for one thing: resampling
+# audio. rapid_mlx.audio.resampling has the same two functions in NumPy, so
+# point them there and drop SciPy (52 MB and 100 native libraries). Fail when an
+# upstream import changes, so the patch is reviewed and not skipped.
+"$STAGE/python/bin/python3.12" - "$STAGE/site-packages" <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+patches = (
+    (
+        "mlx_audio/resample.py",
+        r"^from scipy import signal$",
+        "from rapid_mlx.audio import resampling as signal",
+        1,
+    ),
+    (
+        "mlx_vlm/models/phi4mm/processing_phi4mm.py",
+        r"\bimport scipy\.signal$",
+        "from rapid_mlx.audio import resampling",
+        3,
+    ),
+    (
+        "mlx_vlm/models/phi4mm/processing_phi4mm.py",
+        r"\bscipy\.signal\.resample_poly\(",
+        "resampling.resample_poly(",
+        3,
+    ),
+)
+for name, old, new, expected in patches:
+    path = root / name
+    source, count = re.subn(old, new, path.read_text(encoding="utf-8"), flags=re.M)
+    if count != expected:
+        raise SystemExit(f"ERR: {name} uses SciPy differently; re-check its resampling")
+    path.write_text(source, encoding="utf-8")
+PY
+rm -rf "$STAGE/site-packages/scipy" "$STAGE/site-packages/"scipy-*.dist-info
 
 # mlx-audio ships implementations for dozens of TTS families. The desktop
 # picker deliberately exposes only Qwen3 CustomVoice: it offers real named
@@ -1250,6 +1298,8 @@ from rapid_mlx.image.sd35_runtime import SD35Large
 from rapid_mlx.image.sdxl_runtime import SDXL
 assert importlib.util.find_spec("torch") is None, "PyTorch must stay out of the DMG (size)"
 assert importlib.util.find_spec("matplotlib") is None, "matplotlib must stay out of the DMG (size)"
+for unused in ("hf_transfer", "setuptools", "pyparsing", "dateutil", "six", "scipy"):
+    assert importlib.util.find_spec(unused) is None, unused + " must stay out of the DMG (unused)"
 importlib.import_module("fontTools.ttLib")
 import transformers
 transformers.AutoImageProcessor.from_pretrained
@@ -1279,7 +1329,7 @@ print("mlx_vlm", mlx_vlm.__version__, "mflux", importlib.metadata.version("mflux
         PYTHONPATH="$STAGE/site-packages" \
         PYTHONNOUSERSITE=1 \
         "$STAGE/python/bin/python3.12" -s -c \
-        'from importlib.metadata import version; import numpy as np; import mlx_audio; from mlx_audio.stt.utils import load_model as load_stt_model; from transformers.models.whisper.feature_extraction_whisper import WhisperFeatureExtractor; from mlx_audio.tts.generate import load_model as load_tts_model; from mlx_audio.tts.models.qwen3_tts import Model as Qwen3TTSModel; from scipy import signal; import soundfile; from rapid_mlx.audio.tts import AudioOutput, TTSEngine; payload = TTSEngine.__new__(TTSEngine).to_bytes(AudioOutput(audio=np.zeros(8, dtype=np.float32), sample_rate=24000, duration=8/24000), format="wav"); assert payload.startswith(b"RIFF"); print("mlx_audio", version("mlx-audio"))' 2>&1)" || {
+        'from importlib.metadata import version; import numpy as np; import mlx_audio; from mlx_audio.stt.utils import load_model as load_stt_model; from transformers.models.whisper.feature_extraction_whisper import WhisperFeatureExtractor; from mlx_audio.tts.generate import load_model as load_tts_model; from mlx_audio.tts.models.qwen3_tts import Model as Qwen3TTSModel; from mlx_audio.resample import resample_audio_array; assert resample_audio_array(np.zeros(441, dtype=np.float32), 44100, 16000).shape == (160,); import mlx_vlm.models.phi4mm.processing_phi4mm; import soundfile; from rapid_mlx.audio.tts import AudioOutput, TTSEngine; payload = TTSEngine.__new__(TTSEngine).to_bytes(AudioOutput(audio=np.zeros(8, dtype=np.float32), sample_rate=24000, duration=8/24000), format="wav"); assert payload.startswith(b"RIFF"); print("mlx_audio", version("mlx-audio"))' 2>&1)" || {
         echo "ERR: bundled audio runtime import failed — desktop Audio would be unusable:" >&2
         echo "$AUDIO_OUT" >&2
         exit 3

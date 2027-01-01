@@ -551,6 +551,21 @@ struct FolderChatScope: Codable, Equatable, Sendable {
     }
 }
 
+/// A row on screen that the harness has not stored.
+struct ChatWireEarlierMessage: Codable, Equatable, Sendable {
+    let role: String
+    let text: String
+    let attachmentIDs: [String]
+    /// True when it was written from files that stay on this Mac.
+    var localOnly: Bool? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case role, text
+        case attachmentIDs = "attachment_ids"
+        case localOnly = "local_only"
+    }
+}
+
 struct ChatTurnRequest: Codable, Equatable, Sendable {
     enum Surface: String, Codable, Sendable {
         case desktop = "desktop"
@@ -580,11 +595,24 @@ struct ChatTurnRequest: Codable, Equatable, Sendable {
     let actionTools: Bool
     let approvals: Approvals
     let temperature: Double
+    let topP: Double?
+    let repetitionPenalty: Double?
+    let instructions: String?
+    let reasoningEffort: String?
     let maxTokens: Int
     let contextTokens: Int
     let mode: Mode
+    let fromMessageID: String?
+    let earlier: [ChatWireEarlierMessage]?
     let inferenceAPIKey: String?
     let localSearch: FolderChatScope?
+    /// Left out when unused, so an owner that predates them still answers.
+    let disabledTools: [String]?
+    let askBeforeFetch: Bool?
+    let webSearchProvider: String?
+    let webSearchAPIKey: String?
+    let connectorTools: [String]?
+    let approvedConnectorTools: [String]?
 
     private enum CodingKeys: String, CodingKey {
         case v = "v"
@@ -602,11 +630,23 @@ struct ChatTurnRequest: Codable, Equatable, Sendable {
         case actionTools = "action_tools"
         case approvals = "approvals"
         case temperature = "temperature"
+        case topP = "top_p"
+        case repetitionPenalty = "repetition_penalty"
+        case instructions = "instructions"
+        case reasoningEffort = "reasoning_effort"
         case maxTokens = "max_tokens"
         case contextTokens = "context_tokens"
         case mode = "mode"
+        case fromMessageID = "from_message_id"
+        case earlier = "earlier"
         case inferenceAPIKey = "inference_api_key"
         case localSearch = "local_search"
+        case disabledTools = "disabled_tools"
+        case askBeforeFetch = "ask_before_fetch"
+        case webSearchProvider = "web_search_provider"
+        case webSearchAPIKey = "web_search_api_key"
+        case connectorTools = "connector_tools"
+        case approvedConnectorTools = "approved_connector_tools"
     }
 
     init(
@@ -625,11 +665,23 @@ struct ChatTurnRequest: Codable, Equatable, Sendable {
         actionTools: Bool = true,
         approvals: Approvals = .`default`,
         temperature: Double = 0.7,
+        topP: Double? = nil,
+        repetitionPenalty: Double? = nil,
+        instructions: String? = nil,
+        reasoningEffort: String? = nil,
         maxTokens: Int = 32768,
         contextTokens: Int = 32768,
         mode: Mode = .append,
+        fromMessageID: String? = nil,
+        earlier: [ChatWireEarlierMessage]? = nil,
         inferenceAPIKey: String? = nil,
-        localSearch: FolderChatScope? = nil
+        localSearch: FolderChatScope? = nil,
+        disabledTools: [String]? = nil,
+        askBeforeFetch: Bool? = nil,
+        webSearchProvider: String? = nil,
+        webSearchAPIKey: String? = nil,
+        connectorTools: [String]? = nil,
+        approvedConnectorTools: [String]? = nil
     ) {
         self.v = v
         self.turnID = turnID
@@ -646,15 +698,27 @@ struct ChatTurnRequest: Codable, Equatable, Sendable {
         self.actionTools = actionTools
         self.approvals = approvals
         self.temperature = temperature
+        self.topP = topP
+        self.repetitionPenalty = repetitionPenalty
+        self.instructions = instructions
+        self.reasoningEffort = reasoningEffort
         self.maxTokens = maxTokens
         self.contextTokens = contextTokens
         self.mode = mode
+        self.fromMessageID = fromMessageID
+        self.earlier = earlier
         self.inferenceAPIKey = inferenceAPIKey
         self.localSearch = localSearch
+        self.disabledTools = disabledTools
+        self.askBeforeFetch = askBeforeFetch
+        self.webSearchProvider = webSearchProvider
+        self.webSearchAPIKey = webSearchAPIKey
+        self.connectorTools = connectorTools
+        self.approvedConnectorTools = approvedConnectorTools
     }
 
     init(from decoder: Decoder) throws {
-        try checkWireKeys(decoder, allowed: ["v", "turn_id", "conversation_id", "workspace", "branch_id", "expected_revision", "text", "attachment_ids", "inference_url", "model", "surface", "thinking", "action_tools", "approvals", "temperature", "max_tokens", "context_tokens", "mode", "inference_api_key", "local_search"])
+        try checkWireKeys(decoder, allowed: ["v", "turn_id", "conversation_id", "workspace", "branch_id", "expected_revision", "text", "attachment_ids", "inference_url", "model", "surface", "thinking", "action_tools", "approvals", "temperature", "top_p", "repetition_penalty", "instructions", "reasoning_effort", "max_tokens", "context_tokens", "mode", "from_message_id", "earlier", "inference_api_key", "local_search", "disabled_tools", "ask_before_fetch", "web_search_provider", "web_search_api_key", "connector_tools", "approved_connector_tools"])
         let c = try decoder.container(keyedBy: CodingKeys.self)
         v = try c.value(Int.self, forKey: .v, default: 1)
         guard v == 1 else { throw ChatWireError.invalidField("v") }
@@ -679,13 +743,30 @@ struct ChatTurnRequest: Codable, Equatable, Sendable {
         approvals = try c.value(Approvals.self, forKey: .approvals, default: .`default`)
         temperature = try c.value(Double.self, forKey: .temperature, default: 0.7)
         guard temperature >= 0, temperature <= 2 else { throw ChatWireError.invalidField("temperature") }
+        topP = try c.decodeIfPresent(Double.self, forKey: .topP)
+        guard topP.map({ $0 > 0 && $0 <= 1 }) ?? true else { throw ChatWireError.invalidField("top_p") }
+        repetitionPenalty = try c.decodeIfPresent(Double.self, forKey: .repetitionPenalty)
+        guard repetitionPenalty.map({ $0 >= 0.5 && $0 <= 2 }) ?? true else { throw ChatWireError.invalidField("repetition_penalty") }
+        instructions = try c.decodeIfPresent(String.self, forKey: .instructions)
+        guard (instructions?.unicodeScalars.count ?? 0) <= 65536 else { throw ChatWireError.invalidField("instructions") }
+        reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort)
         maxTokens = try c.value(Int.self, forKey: .maxTokens, default: 32768)
         guard maxTokens >= 1, maxTokens <= 32768 else { throw ChatWireError.invalidField("max_tokens") }
         contextTokens = try c.value(Int.self, forKey: .contextTokens, default: 32768)
         guard contextTokens >= 512, contextTokens <= 131072 else { throw ChatWireError.invalidField("context_tokens") }
         mode = try c.value(Mode.self, forKey: .mode, default: .append)
+        fromMessageID = try c.decodeIfPresent(String.self, forKey: .fromMessageID)
+        guard (fromMessageID?.unicodeScalars.count ?? 0) <= 80 else { throw ChatWireError.invalidField("from_message_id") }
+        earlier = try c.decodeIfPresent([ChatWireEarlierMessage].self, forKey: .earlier)
+        guard (earlier?.count ?? 0) <= 4096 else { throw ChatWireError.invalidField("earlier") }
         inferenceAPIKey = try c.decodeIfPresent(String.self, forKey: .inferenceAPIKey)
         localSearch = try c.decodeIfPresent(FolderChatScope.self, forKey: .localSearch)
+        disabledTools = try c.decodeIfPresent([String].self, forKey: .disabledTools)
+        askBeforeFetch = try c.decodeIfPresent(Bool.self, forKey: .askBeforeFetch)
+        webSearchProvider = try c.decodeIfPresent(String.self, forKey: .webSearchProvider)
+        webSearchAPIKey = try c.decodeIfPresent(String.self, forKey: .webSearchAPIKey)
+        connectorTools = try c.decodeIfPresent([String].self, forKey: .connectorTools)
+        approvedConnectorTools = try c.decodeIfPresent([String].self, forKey: .approvedConnectorTools)
     }
 }
 

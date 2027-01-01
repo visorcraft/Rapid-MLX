@@ -111,8 +111,8 @@ struct SidecarBuildScriptTests {
                 "The build must fail closed if pip does not install the requested compatible wheels.")
         let installs = script.replacingOccurrences(of: "\\\n", with: "")
             .components(separatedBy: "\n")
-            .filter { $0.hasPrefix(#""$STAGE/python/bin/python3.12" -m pip install "#) }
-        #expect(installs.count == 2)
+            .filter { $0.contains(#""$STAGE/python/bin/python3.12" -m pip install "#) }
+        #expect(installs.count == 3)
         let locked = try #require(installs.first { $0.contains(#"--requirement "$SIDECAR_LOCK""#) })
         #expect(locked.contains(" --require-hashes "))
         #expect(locked.contains(" --only-binary=:all: "))
@@ -120,6 +120,8 @@ struct SidecarBuildScriptTests {
         #expect(source.contains(#""${RAPID_MLX_INSTALL_TARGET}[audio-desktop,computer-use]""#))
         #expect(source.contains(" --no-deps "),
                 "The application and runtime install must not resolve dependencies outside the lock.")
+        #expect(source.contains(" --no-build-isolation "),
+                "Build isolation would download setuptools and wheel outside the lock.")
     }
 
     @Test("Desktop image stack is pinned and the full mflux runtime is proven")
@@ -176,17 +178,17 @@ struct SidecarBuildScriptTests {
                 "The build smoke must import the speech loader.")
         #expect(script.contains("from mlx_audio.tts.models.qwen3_tts import Model"),
                 "The smoke must cover the preset-voice family exposed by the desktop picker.")
-        #expect(script.contains("from scipy import signal"),
-                "The smoke must cover the resampler after SciPy trimming.")
+        #expect(script.contains("resample_audio_array(np.zeros(441, dtype=np.float32), 44100, 16000)"),
+                "The smoke must resample audio, because the bundle has no SciPy.")
         #expect(script.contains("TTSEngine.__new__(TTSEngine).to_bytes"),
-                "The smoke must encode a WAV after scipy.io has been trimmed.")
+                "The smoke must encode a WAV, because the bundle has no SciPy.")
         #expect(script.contains(#"-not -name qwen3_tts -not -name chatterbox -not -name __pycache__"#),
                 "Qwen3 TTS and its mlx-audio 0.5.3 Chatterbox codec closure must survive trimming.")
         #expect(!script.contains(#"rm -rf "$STAGE/site-packages/mlx_audio/tts/models""#),
                 "The trim must never remove the complete TTS model directory.")
         // Measured base runtimes plus the bundled ffmpeg and ffprobe, with
         // PyTorch and OpenCV excluded.
-        #expect(script.contains(#"MACHO_BASELINE_COUNT="${MACHO_BASELINE_COUNT:-206}""#),
+        #expect(script.contains(#"MACHO_BASELINE_COUNT="${MACHO_BASELINE_COUNT:-105}""#),
                 "The signing baseline must include the measured full-runtime closure.")
     }
 
@@ -281,10 +283,6 @@ struct SidecarBuildScriptTests {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("scripts/build-sidecar.sh")
-    }
-
-    private static var appBuildScriptURL: URL {
-        scriptURL.deletingLastPathComponent().appendingPathComponent("build.sh")
     }
 
     private static var constraintsURL: URL {

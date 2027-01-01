@@ -28,7 +28,6 @@ rapid_mlx/bench/tier_runner.py 2
 rapid_mlx/benchmark.py 8
 rapid_mlx/chat_mcp.py 2
 rapid_mlx/cli.py 15
-rapid_mlx/community_bench/submission.py 1
 rapid_mlx/disk_stream_patch.py 2
 rapid_mlx/doctor/env_health.py 1
 rapid_mlx/engine/base.py 1
@@ -83,7 +82,7 @@ rapid_mlx/offset_reader.py 10
 rapid_mlx/optimizations.py 3
 rapid_mlx/output_collector.py 1
 rapid_mlx/output_router.py 3
-rapid_mlx/paged_cache.py 20
+rapid_mlx/paged_cache.py 16
 rapid_mlx/patches/deepseek_v32_indexer_gate.py 2
 rapid_mlx/patches/qwen3_next_mtp.py 2
 rapid_mlx/pflash.py 4
@@ -99,7 +98,6 @@ rapid_mlx/repetition_guard.py 2
 rapid_mlx/routes/anthropic.py 5
 rapid_mlx/routes/audio.py 6
 rapid_mlx/routes/chat.py 35
-rapid_mlx/routes/completions.py 1
 rapid_mlx/routes/images.py 2
 rapid_mlx/routes/responses.py 10
 rapid_mlx/routes/video.py 2

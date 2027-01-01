@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import psutil
+from packaging.version import InvalidVersion, Version
 
 from rapid_mlx.headless_service.config import atomic_write
 
@@ -36,6 +37,11 @@ WIRE_VERSION = 1
 CAPABILITIES = {
     "grounded_folder_chat_v1": True,
     "generation_metrics_v1": True,
+    "turn_settings_v1": True,
+    "cloud_inference_v1": True,
+    "from_message_v1": True,
+    "turn_tools_v1": True,
+    "retire_v1": True,
     "streaming": True,
     "replay": True,
     "branches": True,
@@ -72,8 +78,28 @@ def profile_directory(profile: str = "default") -> Path:
     return root / profile
 
 
-def _private_directory(path: Path) -> None:
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+def _temporary_for() -> psutil.Process | None:
+    """The app whose temporary chat this is, when the profile holds only that.
+
+    Such an owner keeps the chat in memory and lives exactly as long as the app
+    process and the directory the app made for the chat: deleting that
+    directory, quitting and crashing all end it.
+    """
+    value = os.environ.get("RAPID_MLX_CHAT_TEMPORARY_FOR", "")
+    if not value:
+        return None
+    try:
+        return psutil.Process(int(value))
+    except (ValueError, psutil.Error):
+        raise RuntimeError("The app this temporary chat belongs to is gone") from None
+
+
+def _private_directory(path: Path, *, parents: bool = True) -> None:
+    path.mkdir(mode=0o700, parents=parents, exist_ok=True)
+    _check_private_directory(path)
+
+
+def _check_private_directory(path: Path) -> None:
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         raise RuntimeError("Chat profile directory must be owned by the current user")
@@ -121,13 +147,84 @@ def _endpoint(value: str) -> str:
     return value
 
 
+def _is_older(build) -> bool:
+    from rapid_mlx import __version__
+
+    try:
+        return bool(Version(build) < Version(__version__))
+    except (InvalidVersion, TypeError):
+        return False
+
+
+def _authority(run: Path, discovery: dict) -> tuple[str, str] | None:
+    """Endpoint and bearer of the recorded owner, if that process still runs."""
+    epoch = str(uuid.UUID(discovery["owner_epoch"]))
+    credential = discovery["credential_file"]
+    if credential != f"bearer-{epoch}":
+        raise RuntimeError("Invalid chat owner credential reference")
+    endpoint = _endpoint(discovery["endpoint"])
+    token = _read_private(run / credential).strip()
+    # Process identity is an additional stale-discovery check, never kill authority.
+    process = psutil.Process(discovery["pid"])
+    if not token or abs(process.create_time() - discovery["process_start_time"]) > 0.01:
+        return None
+    return endpoint, token
+
+
+_ABSENT = (
+    FileNotFoundError,
+    ProcessLookupError,
+    psutil.NoSuchProcess,
+    httpx.HTTPError,
+    ValueError,
+    KeyError,
+    TypeError,
+)
+
+
+def _retire_older(run: Path, lifetime: int, deadline: float) -> None:
+    """Ask an idle owner from an older build to exit, so this build replaces it.
+
+    An app update would otherwise keep talking to the previous version for as
+    long as any client stays attached. Only a newer build asks, so two installed
+    versions never take turns replacing each other. An owner that is answering,
+    or too old to be asked, is left alone.
+    """
+    try:
+        discovery = json.loads(_read_private(run / "discovery.json"))
+        if not discovery.get("capabilities", {}).get("retire_v1") or not _is_older(
+            discovery.get("build_version")
+        ):
+            return
+        authority = _authority(run, discovery)
+        if authority is None:
+            return
+        endpoint, token = authority
+        with httpx.Client(timeout=2, trust_env=False, follow_redirects=False) as client:
+            response = client.post(
+                endpoint + "/v1/rapid/chat/retire",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        if response.status_code != 204:
+            return
+    except _ABSENT:
+        return
+    while time.monotonic() < deadline:
+        try:
+            fcntl.flock(lifetime, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            time.sleep(0.05)
+        else:
+            fcntl.flock(lifetime, fcntl.LOCK_UN)
+            return
+
+
 def discover(profile: str = "default") -> dict | None:
     """Return a verified owner and its in-memory credential, or no live owner."""
     run = profile_directory(profile) / "run"
-    if not run.exists():
-        return None
-    _private_directory(run)
     try:
+        # Looking never creates: the chat may be closed at this very moment.
+        _check_private_directory(run)
         discovery = json.loads(_read_private(run / "discovery.json"))
         if discovery.get("format_version") != FORMAT_VERSION:
             raise RuntimeError("Chat owner discovery requires an upgrade")
@@ -136,18 +233,10 @@ def discover(profile: str = "default") -> dict | None:
             or discovery.get("schema_version") != SCHEMA_VERSION
         ):
             raise RuntimeError("Chat owner protocol requires an upgrade")
-        epoch = str(uuid.UUID(discovery["owner_epoch"]))
-        credential = discovery["credential_file"]
-        if credential != f"bearer-{epoch}":
-            raise RuntimeError("Invalid chat owner credential reference")
-        endpoint = _endpoint(discovery["endpoint"])
-        token = _read_private(run / credential).strip()
-        if not token:
+        authority = _authority(run, discovery)
+        if authority is None:
             return None
-        # Process identity is an additional stale-discovery check, never kill authority.
-        process = psutil.Process(discovery["pid"])
-        if abs(process.create_time() - discovery["process_start_time"]) > 0.01:
-            return None
+        endpoint, token = authority
         with httpx.Client(
             timeout=0.75, trust_env=False, follow_redirects=False
         ) as client:
@@ -159,31 +248,24 @@ def discover(profile: str = "default") -> dict | None:
             return None
         handshake = response.json()
         if (
-            handshake.get("owner_epoch") != epoch
+            handshake.get("owner_epoch") != discovery["owner_epoch"]
             or handshake.get("store_uuid") != discovery["store_uuid"]
         ):
             return None
         if handshake.get("wire_version") != WIRE_VERSION:
             raise RuntimeError("Chat owner protocol requires an upgrade")
         return {**discovery, "token": token}
-    except (
-        FileNotFoundError,
-        ProcessLookupError,
-        psutil.NoSuchProcess,
-        httpx.HTTPError,
-        ValueError,
-        KeyError,
-        TypeError,
-    ):
+    except _ABSENT:
         return None
 
 
 def discover_or_start(profile: str = "default", *, timeout: float = 20.0) -> dict:
     """Serialize launch; a held lifetime lock always prevents replacement."""
     directory = profile_directory(profile)
-    _private_directory(directory)
+    # A closed temporary chat must not get its deleted directory back.
+    _private_directory(directory, parents=_temporary_for() is None)
     run = directory / "run"
-    _private_directory(run)
+    _private_directory(run, parents=False)
     deadline = time.monotonic() + timeout
     with os.fdopen(_open_private(run / "startup.lock", create=True), "w") as startup:
         while True:
@@ -194,12 +276,13 @@ def discover_or_start(profile: str = "default", *, timeout: float = 20.0) -> dic
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Timed out waiting for chat owner startup")
                 time.sleep(0.05)
-        existing = discover(profile)
-        if existing:
-            return existing
         lifetime = _open_private(run / "owner.lock", create=True)
         launched = None
         try:
+            _retire_older(run, lifetime, deadline)
+            existing = discover(profile)
+            if existing:
+                return existing
             try:
                 fcntl.flock(lifetime, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -280,16 +363,17 @@ async def run_owner(profile: str) -> None:
     from rapid_mlx.chat_runtime.store import Store
 
     directory = profile_directory(profile)
-    _private_directory(directory)
+    app_process = _temporary_for()
+    _private_directory(directory, parents=app_process is None)
     run = directory / "run"
-    _private_directory(run)
+    _private_directory(run, parents=False)
     lifetime = _open_private(run / "owner.lock", create=True)
     try:
         try:
             fcntl.flock(lifetime, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        store = await Store.open(directory)
+        store = await Store.open(directory, temporary=app_process is not None)
         runtime = Runtime(store)
         leases = ClientLeases()
         epoch = str(uuid.uuid4())
@@ -312,7 +396,13 @@ async def run_owner(profile: str) -> None:
             "capabilities": CAPABILITIES,
             "credential_file": credential.name,
         }
-        app = create_app(store, runtime, token, metadata=metadata, leases=leases)
+
+        def stop():
+            server.should_exit = True
+
+        app = create_app(
+            store, runtime, token, metadata=metadata, leases=leases, stop=stop
+        )
         server = uvicorn.Server(
             uvicorn.Config(
                 app,
@@ -326,14 +416,23 @@ async def run_owner(profile: str) -> None:
         async def watch_idle():
             while not server.should_exit:
                 await asyncio.sleep(min(1.0, max(0.05, idle_seconds / 4)))
-                if leases.idle(idle_seconds, bool(runtime.active_turns)):
+                if app_process is not None:
+                    done = not (run.exists() and app_process.is_running())
+                else:
+                    done = leases.idle(idle_seconds, bool(runtime.active_turns))
+                if done:
                     server.should_exit = True
 
         watcher = None
         try:
             await store.recover_interrupted()
-            atomic_write(credential, token.encode())
-            atomic_write(run / "discovery.json", json.dumps(metadata).encode())
+            # A temporary chat closed during startup has no directory to return to.
+            atomic_write(credential, token.encode(), create_parent=False)
+            atomic_write(
+                run / "discovery.json",
+                json.dumps(metadata).encode(),
+                create_parent=False,
+            )
             # Startup and recovery must not consume the discoverable idle window.
             leases.touch()
             watcher = asyncio.create_task(watch_idle())
@@ -347,8 +446,12 @@ async def run_owner(profile: str) -> None:
             await store.close()
             listener.close()
             credential.unlink(missing_ok=True)
-            # Still under the lifetime lock; no new owner's discovery can exist.
-            (run / "discovery.json").unlink(missing_ok=True)
+            # Once someone deletes the chat folder, a new owner can already be
+            # running at this same path; its discovery is not ours to remove.
+            with contextlib.suppress(OSError, ValueError):
+                discovery = json.loads(_read_private(run / "discovery.json"))
+                if discovery.get("owner_epoch") == epoch:
+                    (run / "discovery.json").unlink()
     finally:
         os.close(lifetime)
 

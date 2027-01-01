@@ -82,12 +82,12 @@
         }
       }
     },
-    "Cloud conversations are answered by QuickSilver Pro and its model providers, not by this Mac. Only the text of conversations marked Cloud is sent." : {
+    "Cloud conversations are answered by QuickSilver Pro and its model providers, not by this Mac. Only conversations marked Cloud are sent, with the time, time zone and language of this Mac." : {
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "云端对话由 QuickSilver Pro 及其模型供应商回答，不在这台 Mac 上运行。只会发送标有“云端”的对话文字。"
+            "value" : "云端对话由 QuickSilver Pro 及其模型供应商回答，不在这台 Mac 上运行。只会发送标有“云端”的对话，以及这台 Mac 的时间、时区和语言。"
           }
         }
       }
@@ -242,6 +242,26 @@
         }
       }
     },
+    "Your free credit is used up" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "送你的免费额度用完了"
+          }
+        }
+      }
+    },
+    "Add credit to keep using cloud models. Models on this Mac stay free." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "充值后可以继续用云端模型。这台 Mac 上的模型一直免费。"
+          }
+        }
+      }
+    },
     "You're out of credit" : {
       "localizations" : {
         "zh-Hans" : {
@@ -272,12 +292,12 @@
         }
       }
     },
-    "This cloud model is no longer offered." : {
+    "%@ isn't available for your account." : {
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这个云端模型已不再提供。"
+            "value" : "你的账户暂时不能用 %@。"
           }
         }
       }
@@ -6403,6 +6423,16 @@
         }
       }
     },
+    "Choose another cloud model below, then try again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在下面换一个云端模型，再试一次。"
+          }
+        }
+      }
+    },
     "Memory when loaded" : {
       "localizations" : {
         "zh-Hans" : {
@@ -6877,6 +6907,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "提供商状态"
+          }
+        }
+      }
+    },
+    "Your free credit works with some of the other cloud models." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "免费额度可以用其他几个云端模型。"
           }
         }
       }
@@ -7947,26 +7987,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "。不适合这台 Mac。大约需要 %@"
-          }
-        }
-      }
-    },
-    "Estimated need ≈ %@; your Mac has about %@ available for the model." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "预计需要约 %1$@；你的 Mac 有约 %2$@ 可供模型使用。"
-          }
-        }
-      }
-    },
-    "Estimated footprint exceeds your Mac's usable RAM (%@)." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "预计内存占用超过你的 Mac 可用的内存（%@）。"
           }
         }
       }
@@ -9512,6 +9532,26 @@
         }
       }
     },
+    "Add credit to use %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "充值后才能使用 %@"
+          }
+        }
+      }
+    },
+    "More cloud models" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更多云端模型"
+          }
+        }
+      }
+    },
     "More results may appear as indexing continues. You can try different words now.": {
       "localizations": {
         "zh-Hans": {
@@ -11032,16 +11072,6 @@
         }
       }
     },
-    "Not installed" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "未安装"
-          }
-        }
-      }
-    },
     "Crashed" : {
       "localizations" : {
         "zh-Hans" : {
@@ -11320,16 +11350,6 @@
         }
       }
     },
-    "%@ Continuing may cause swap thrashing, performance crashes, or system lock-up." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ 继续操作可能导致频繁换页、性能崩溃或系统卡死。"
-          }
-        }
-      }
-    },
     "%@ file, %@, %@" : {
       "localizations" : {
         "zh-Hans" : {
@@ -11386,16 +11406,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@ 未在运行，重试后可继续。"
-          }
-        }
-      }
-    },
-    "%@ likely won't fit your %lld GB Mac" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ 可能超出这台 %lld GB Mac 的内存"
           }
         }
       }
@@ -13274,16 +13284,6 @@
         }
       }
     },
-    "Download the weights from Hugging Face. Start it once the download finishes. Can take several minutes on first run." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "从 Hugging Face 下载权重，下载完成后即可启动。首次运行可能需要几分钟。"
-          }
-        }
-      }
-    },
     "Download update %@" : {
       "localizations" : {
         "zh-Hans" : {
@@ -14480,16 +14480,6 @@
         }
       }
     },
-    "Loading into memory…" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在载入内存…"
-          }
-        }
-      }
-    },
     "Loading model catalog…" : {
       "localizations" : {
         "zh-Hans" : {
@@ -15402,16 +15392,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "快速开始"
-          }
-        }
-      }
-    },
-    "Quickstart download in progress" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "快速开始下载进行中"
           }
         }
       }
@@ -16666,16 +16646,6 @@
         }
       }
     },
-    "Start the model (cached locally)" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "启动模型（已缓存在本地）"
-          }
-        }
-      }
-    },
     "Starting %@" : {
       "localizations" : {
         "zh-Hans" : {
@@ -16746,16 +16716,6 @@
         }
       }
     },
-    "Stop model" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "停止模型"
-          }
-        }
-      }
-    },
     "Stop serving and delete %@ from disk" : {
       "localizations" : {
         "zh-Hans" : {
@@ -16782,16 +16742,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "卸载模型前请先停止正在生成的回复"
-          }
-        }
-      }
-    },
-    "Stop the running model and free its memory" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "停止正在运行的模型并释放其内存"
           }
         }
       }
@@ -17142,16 +17092,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此模型正在使用一次性密钥。"
-          }
-        }
-      }
-    },
-    "This model likely won't fit your %lld GB Mac" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此模型可能超出这台 %lld GB Mac 的内存"
           }
         }
       }
@@ -26690,12 +26630,222 @@
         }
       }
     },
-    "Update the chat owner to use folder chat." : {
+    "Interrupted." : {
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请更新对话服务以使用文件夹对话。"
+            "value" : "已中断。"
+          }
+        }
+      }
+    },
+    "The answer was interrupted because Rapid-MLX restarted. Try again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rapid-MLX 重新启动，回答中断了。请重试。"
+          }
+        }
+      }
+    },
+    "The model stopped before writing an answer. Try again, or start a new chat." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型没有写出答案就停止了。请重试，或新建一个对话。"
+          }
+        }
+      }
+    },
+    "This model can't read images. Choose one that can, or remove the image." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个模型看不了图片。请换一个能看图的模型，或移除图片。"
+          }
+        }
+      }
+    },
+    "Couldn't tell whether this model can read images. Try again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法确定这个模型能不能看图片。请重试。"
+          }
+        }
+      }
+    },
+    "Couldn't send your answer. Try again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没能送出你的选择。请重试。"
+          }
+        }
+      }
+    },
+    "Couldn't confirm the stop. The answer may still be running." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没能确认已停止，回答可能还在继续。"
+          }
+        }
+      }
+    },
+    "Lost the connection to this answer. Try again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这次回答的连接断开了。请重试。"
+          }
+        }
+      }
+    },
+    "Open this web page?" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开这个网页？"
+          }
+        }
+      }
+    },
+    "Run this command?" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "运行这条命令？"
+          }
+        }
+      }
+    },
+    "Run this Python code?" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "运行这段 Python 代码？"
+          }
+        }
+      }
+    },
+    "Make this file change?" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "进行这项文件修改？"
+          }
+        }
+      }
+    },
+    "Allow this action?" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "允许这项操作？"
+          }
+        }
+      }
+    },
+    "Waiting for approval" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "等待你的许可"
+          }
+        }
+      }
+    },
+    "Older messages were summarized to make room." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "较早的消息已总结，以腾出空间。"
+          }
+        }
+      }
+    },
+    "Chat could not start. Quit Rapid-MLX and open it again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "对话无法启动。请退出 Rapid-MLX 后重新打开。"
+          }
+        }
+      }
+    },
+    "Part of Rapid-MLX is missing or damaged. Install it again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rapid-MLX 有文件缺失或损坏。请重新安装。"
+          }
+        }
+      }
+    },
+    "A newer copy of Rapid-MLX is running chat. Update this one, then try again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "另一个较新的 Rapid-MLX 正在处理对话。请更新这一个，再重试。"
+          }
+        }
+      }
+    },
+    "Something went wrong while answering. Try again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "回答时出了点问题。请重试。"
+          }
+        }
+      }
+    },
+    "Could not open this saved passage. Try again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打不开这段已保存的内容。请重试。"
+          }
+        }
+      }
+    },
+    "An older copy of Rapid-MLX is still closing. Try again in a few minutes." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版 Rapid-MLX 还在退出。请过几分钟再试。"
+          }
+        }
+      }
+    },
+    "An older copy of Rapid-MLX is still running chat. Quit it, then send again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还有一个旧版 Rapid-MLX 在处理聊天。请先退出它，再重新发送。"
           }
         }
       }
@@ -26756,16 +26906,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "预览已缩短。"
-          }
-        }
-      }
-    },
-    "Could not open this saved passage. Reconnect to the chat owner and try again." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "无法打开此已保存的片段。请重新连接对话服务后重试。"
           }
         }
       }

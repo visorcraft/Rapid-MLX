@@ -9,7 +9,7 @@ struct CloudSettingsPanel: View {
         VStack(alignment: .leading, spacing: RapidTheme.Space.xl) {
             SectionHeader(
                 String(localized: "Cloud"),
-                subtitle: String(localized: "Cloud conversations are answered by QuickSilver Pro and its model providers, not by this Mac. Only the text of conversations marked Cloud is sent."),
+                subtitle: String(localized: "Cloud conversations are answered by QuickSilver Pro and its model providers, not by this Mac. Only conversations marked Cloud are sent, with the time, time zone and language of this Mac."),
                 emphasis: .page
             )
             SettingsSection {
@@ -41,6 +41,9 @@ struct CloudSettingsPanel: View {
                 title: String(localized: "Credit left: \(Self.amount(signedIn.credit.availableUSD))"),
                 detail: CloudNoticeCard.trialNote(for: signedIn.credit), id: "Credit"
             ) {
+                button("Add credit", id: "AddCredit") {
+                    NSWorkspace.shared.open(CloudAccountModel.topUpPage(for: signedIn))
+                }
                 button("Manage account", id: "Manage") { NSWorkspace.shared.open(signedIn.links.manage) }
             }
         case .waiting:
@@ -86,7 +89,7 @@ struct CloudSettingsPanel: View {
     /// sign-in does.
     static func reason(_ problem: CloudAccountError?) -> String? {
         guard let problem else { return nil }
-        let reason = CloudChatClient.reason(for: problem)
+        let reason = CloudChatError(problem)
         return reason == .signIn ? nil : CloudNoticeCard.content(for: reason, state: .signedOut).title
     }
 }

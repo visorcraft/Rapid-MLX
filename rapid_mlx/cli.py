@@ -1518,6 +1518,10 @@ def _configure_engineless_server_security(args, server) -> None:
 
     from .middleware.auth import configure_rate_limiter
 
+    # No ``load_model`` here to attach the dashboard for ``--admin``.
+    server._dashboard_enabled = bool(getattr(args, "admin", False))
+    server.register_dashboard_router_if_enabled()
+
     server._api_key = server._resolve_api_key(args.api_key)
     server._default_timeout = args.timeout
 
@@ -2797,19 +2801,6 @@ def _try_mirror_prefetch(
         ),
         model_name,
     )
-
-
-def _env_flag_active(raw: str | None) -> bool:
-    """True when an HF/transformers offline-style env flag is enabled.
-
-    Bounded local truth-value predicate reproducing huggingface_hub's
-    ``_is_true`` semantics exactly (only ``1``/``ON``/``YES``/``TRUE`` count;
-    ``0``/``false``/empty leave it off) without depending on the library's
-    private ``constants._is_true`` helper, whose return type is untyped.
-    """
-    from rapid_mlx.model_metadata import env_flag_active
-
-    return env_flag_active(raw)
 
 
 def _offline_hub_mode_active() -> bool:

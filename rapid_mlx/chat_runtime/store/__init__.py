@@ -18,7 +18,7 @@ from ..events import Event
 from ..path_policy import workspace_path
 from .writer import Writer
 
-MAX_ATTACHMENT_BYTES = 1024 * 1024
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 # The wire models are also the persistence allowlist; never store provider extras.
 EVENT_FIELDS = {
     model.model_fields["type"].default: tuple(
@@ -86,7 +86,10 @@ from .subruns import Subruns
 class Store(ActionLedger, Subruns):
     schema_version = SCHEMA_VERSION
 
-    def __init__(self, profile_dir):
+    def __init__(self, profile_dir, *, temporary=False):
+        # A temporary chat's text and attachments stay in this process.
+        self.temporary = temporary
+        self.blobs: dict[str, bytes] = {}
         self.directory = Path(profile_dir)
         self.path = self.directory / "history.sqlite"
         self.blob_dir = self.directory / "blobs" / "sha256"
@@ -94,17 +97,21 @@ class Store(ActionLedger, Subruns):
         self.writer = Writer(self._connect)
 
     @classmethod
-    async def open(cls, profile_dir):
-        store = cls(profile_dir)
+    async def open(cls, profile_dir, *, temporary=False):
+        store = cls(profile_dir, temporary=temporary)
         await store.writer.start()
         return store
 
     def _connect(self):
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.blob_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        db = sqlite3.connect(self.path, isolation_level=None, timeout=10)
+        if self.temporary:
+            db = sqlite3.connect(":memory:", isolation_level=None)
+            db.execute("PRAGMA temp_store=MEMORY")
+        else:
+            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.blob_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            db = sqlite3.connect(self.path, isolation_level=None, timeout=10)
+            os.chmod(self.path, 0o600)
         db.row_factory = sqlite3.Row
-        os.chmod(self.path, 0o600)
         try:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
@@ -415,6 +422,62 @@ class Store(ActionLedger, Subruns):
 
         return await self.writer.call(get)
 
+    async def history(self, request):
+        """What a turn follows: the message it names, or its branch."""
+
+        def get(db):
+            branch = self._branch(db, request.branch_id)
+            head = branch["head_id"]
+            if request.from_message_id is not None:
+                head = request.from_message_id or None
+            return self._path(db, request.conversation_id, head)
+
+        return await self.writer.call(get)
+
+    @staticmethod
+    def _branch_at(db, branch, message_id):
+        """The branch that ends at a message, started there if none does."""
+        conversation_id = branch["conversation_id"]
+        if (
+            message_id is not None
+            and db.execute(
+                "SELECT 1 FROM messages WHERE id=? AND conversation_id=?",
+                (message_id, conversation_id),
+            ).fetchone()
+            is None
+        ):
+            raise ValueError("message not found in this conversation")
+        row = db.execute(
+            "SELECT * FROM branches WHERE conversation_id=? AND head_id IS ?"
+            " ORDER BY id=? DESC,created_at DESC,id LIMIT 1",
+            (conversation_id, message_id, branch["id"]),
+        ).fetchone()
+        if row is None:
+            branch_id = uid()
+            db.execute(
+                "INSERT INTO branches(id,conversation_id,head_id,created_at,fresh_approval) VALUES(?,?,?,?,1)",
+                (branch_id, conversation_id, message_id, now()),
+            )
+            row = db.execute(
+                "SELECT * FROM branches WHERE id=?", (branch_id,)
+            ).fetchone()
+        return dict(row)
+
+    @staticmethod
+    def _typed_parts(db, conversation_id, message):
+        parts = [{"type": "text", "text": message.get("text", "")}]
+        for aid in message.get("attachment_ids", []):
+            attachment = db.execute(
+                "SELECT * FROM attachments WHERE id=? AND conversation_id=?",
+                (aid, conversation_id),
+            ).fetchone()
+            if attachment is None:
+                raise ValueError("attachment not found")
+            parts.append(
+                {"type": "attachment", "attachment_id": aid, "name": attachment["name"]}
+            )
+        return parts
+
     async def begin_turn(self, request):
         # Only public request fields enter the hash. Credentials and arbitrary
         # provider metadata are intentionally outside the storage boundary.
@@ -437,6 +500,16 @@ class Store(ActionLedger, Subruns):
             "action_tools",
             "approvals",
             "local_search",
+            "top_p",
+            "repetition_penalty",
+            "instructions",
+            "reasoning_effort",
+            "from_message_id",
+            "earlier",
+            "disabled_tools",
+            "ask_before_fetch",
+            "connector_tools",
+            "approved_connector_tools",
         )
         clean = {key: request[key] for key in names if key in request}
         if clean.get("workspace") is not None:
@@ -446,6 +519,21 @@ class Store(ActionLedger, Subruns):
             clean.pop("workspace", None)
         if clean.get("local_search") is None:
             clean.pop("local_search", None)  # Preserve existing v1 request hashes.
+        for key in (
+            "top_p",
+            "repetition_penalty",
+            "instructions",
+            "reasoning_effort",
+            "earlier",
+            "disabled_tools",
+            "ask_before_fetch",
+            "connector_tools",
+            "approved_connector_tools",
+        ):
+            if not clean.get(key):
+                clean.pop(key, None)
+        if clean.get("from_message_id") is None:
+            clean.pop("from_message_id", None)
         digest = fingerprint(clean)
 
         def begin(db):
@@ -469,6 +557,10 @@ class Store(ActionLedger, Subruns):
                     (workspace, clean["conversation_id"]),
                 )
             revision = clean["expected_revision"]
+            if "from_message_id" in clean:
+                # The message itself says what the turn follows.
+                branch = self._branch_at(db, branch, clean["from_message_id"] or None)
+                revision = branch["revision"]
             if revision != branch["revision"]:
                 raise Conflict("stale branch revision")
             if db.execute(
@@ -489,21 +581,16 @@ class Store(ActionLedger, Subruns):
                 text = clean.get("text", "")
                 if not text.strip() and not clean.get("attachment_ids"):
                     raise ValueError("empty prompt")
-                parts = [{"type": "text", "text": text}]
-                for aid in clean.get("attachment_ids", []):
-                    attachment = db.execute(
-                        "SELECT * FROM attachments WHERE id=? AND conversation_id=?",
-                        (aid, branch["conversation_id"]),
-                    ).fetchone()
-                    if attachment is None:
-                        raise ValueError("attachment not found")
-                    parts.append(
-                        {
-                            "type": "attachment",
-                            "attachment_id": aid,
-                            "name": attachment["name"],
-                        }
+                for row in clean.get("earlier", []):
+                    head = self._insert(
+                        db,
+                        branch["conversation_id"],
+                        head,
+                        row["role"],
+                        self._typed_parts(db, branch["conversation_id"], row),
                     )
+                parent = head
+                parts = self._typed_parts(db, branch["conversation_id"], clean)
                 head = self._insert(
                     db, branch["conversation_id"], head, "user", parts, clean["turn_id"]
                 )
@@ -522,6 +609,8 @@ class Store(ActionLedger, Subruns):
                 )
                 if key in clean
             }
+            if any(row.get("local_only") for row in clean.get("earlier", [])):
+                settings["local_rows"] = True
             db.execute(
                 "INSERT INTO turns(id,conversation_id,branch_id,input_id,revision,request_hash,status,settings,created_at) VALUES(?,?,?,?,?,?,'running',?,?)",
                 (
@@ -863,13 +952,13 @@ class Store(ActionLedger, Subruns):
     async def put_attachment(self, conversation_id, name, content, mime="text/plain"):
         if mime == "text/plain":
             if len(content) > MAX_ATTACHMENT_BYTES:
-                raise ValueError("attachment exceeds 1 MiB")
+                raise ValueError("attachment exceeds 20 MiB")
             content.decode("utf-8", errors="strict")
             if b"\x00" in content:
                 raise ValueError("attachment must be UTF-8 text")
         elif (
             mime not in {"image/png", "image/jpeg", "image/webp", "image/gif"}
-            or len(content) > 20 * 1024 * 1024
+            or len(content) > MAX_ATTACHMENT_BYTES
         ):
             raise ValueError("invalid image attachment")
         digest = hashlib.sha256(content).hexdigest()
@@ -885,7 +974,9 @@ class Store(ActionLedger, Subruns):
         self._live(db, conversation_id)
         name = Path(name).name[:200] or "attachment.txt"
         target = self.blob_dir / digest
-        if not target.exists():
+        if self.temporary:
+            self.blobs[digest] = content
+        elif not target.exists():
             atomic_write(target, content)
         attachment = {
             "id": uid(),
@@ -964,6 +1055,48 @@ class Store(ActionLedger, Subruns):
 
         await self.writer.call(save)
 
+    async def asked_folders(self, conversation_id) -> bool:
+        """Whether any answer here was ever written from selected folders."""
+
+        def read(db):
+            return (
+                db.execute(
+                    "SELECT 1 FROM turns WHERE conversation_id=? AND COALESCE(json_extract(settings,'$.local_search'),json_extract(settings,'$.local_rows')) IS NOT NULL LIMIT 1",
+                    (conversation_id,),
+                ).fetchone()
+                is not None
+            )
+
+        return bool(await self.writer.call(read))
+
+    async def used_connectors(self, conversation_id) -> bool:
+        """Whether a connector was ever asked for something here."""
+
+        def read(db):
+            return (
+                db.execute(
+                    "SELECT 1 FROM action_operations WHERE conversation_id=? AND risk='connector' LIMIT 1",
+                    (conversation_id,),
+                ).fetchone()
+                is not None
+            )
+
+        return bool(await self.writer.call(read))
+
+    async def has_attachments(self, conversation_id) -> bool:
+        """Whether a file was ever added here."""
+
+        def read(db):
+            return (
+                db.execute(
+                    "SELECT 1 FROM attachments WHERE conversation_id=? LIMIT 1",
+                    (conversation_id,),
+                ).fetchone()
+                is not None
+            )
+
+        return bool(await self.writer.call(read))
+
     async def preview_attachment(self, conversation_id, attachment_id):
         """Bounded read of the saved excerpt, with the existing ownership check."""
 
@@ -992,7 +1125,10 @@ class Store(ActionLedger, Subruns):
     ):
         if offset < 0 or not 1 <= limit <= 65536:
             raise ValueError("invalid attachment range")
+        text = await self.attachment_text(conversation_id, attachment_id)
+        return text[offset : offset + limit]
 
+    async def attachment_text(self, conversation_id, attachment_id):
         def read(db):
             self._live(db, conversation_id)
             row = db.execute(
@@ -1003,12 +1139,16 @@ class Store(ActionLedger, Subruns):
                 raise KeyError("attachment not authorized")
             if row["mime"] != "text/plain":
                 raise ValueError("image attachment cannot be read as text")
-            return self._attachment_bytes(row).decode("utf-8")[offset : offset + limit]
+            return self._attachment_bytes(row).decode("utf-8")
 
         return await self.writer.call(read)
 
     def _attachment_bytes(self, row):
-        content = (self.blob_dir / row["digest"]).read_bytes()
+        content = (
+            self.blobs[row["digest"]]
+            if self.temporary
+            else (self.blob_dir / row["digest"]).read_bytes()
+        )
         if hashlib.sha256(content).hexdigest() != row["digest"]:
             raise ValueError("attachment integrity check failed")
         return content

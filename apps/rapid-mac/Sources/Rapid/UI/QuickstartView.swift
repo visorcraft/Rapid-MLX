@@ -137,7 +137,6 @@ struct QuickstartModelChoice: Equatable, Identifiable, Sendable {
         self.minRAMGB = minRAMGB
     }
 
-    var isStarter: Bool { tier == .starter }
     var isLowMemory: Bool { tier == .lowMemory }
     /// Whether this choice should appear on a machine with the given
     /// physical RAM. A choice with no ``minRAMGB`` is always visible.
@@ -1120,6 +1119,18 @@ final class QuickstartCoordinator {
     /// user's selection has been invalidated.
     func cancelLowDiskWarning() {
         phase = .idle
+        chatAfterWarning = nil
+    }
+
+    /// Set while "Start chatting" is being checked against the free space, so
+    /// that "Continue anyway" goes on into Chat as the press asked.
+    @ObservationIgnored var chatAfterWarning: ChatEntry?
+    enum ChatEntry { case onThisMac, inCloud }
+
+    /// Used once, by the download it was set for. Leaves the warning behind.
+    func takeChatEntry() -> ChatEntry? {
+        defer { if chatAfterWarning != nil { cancelLowDiskWarning() } }
+        return chatAfterWarning
     }
 
     /// Mark the serve transition (called once the pull lands and we
@@ -2042,17 +2053,13 @@ struct QuickstartView: View {
             onStartInBackground()
             return
         }
+        coordinator.chatAfterWarning = inCloud ? .inCloud : .onThisMac
         downloadPreflightTask?.cancel()
         downloadPreflightTask = Task { @MainActor in
             await Self.preflightDownload(
                 coordinator: coordinator,
                 probe: freeBytesProbe ?? { DiskSpaceProbe.freeBytesForHFCache() },
-                onKickoff: {
-                    coordinator.beginBackgroundSetup(isCached: false)
-                    startSelectedDownload()
-                    onStartInBackground()
-                    if inCloud { onStartInCloud() }
-                }
+                onKickoff: { kickoffDownload() }
             )
         }
     }
@@ -2383,14 +2390,6 @@ struct QuickstartView: View {
                 }
             case .alreadyHere:   return String(localized: "One is already\nhere.")
             }
-        }
-
-        /// Small counts read as words in a display title; beyond ten the
-        /// numeral is clearer than "Fourteen".
-        static func spelledCount(_ count: Int) -> String {
-            let words = ["Zero", "One", "Two", "Three", "Four", "Five",
-                         "Six", "Seven", "Eight", "Nine", "Ten"]
-            return count < words.count ? words[count] : String(count)
         }
     }
 
@@ -3803,20 +3802,6 @@ struct QuickstartView: View {
         return String(localized: "\(size) memory · \(ModelPickerBar.capabilityText(pick.capabilityPct))")
     }
 
-    /// Size lane for a recommended card, looked up from the SSOT by alias so
-    /// the shown footprint matches what Settings/GUI would recommend. Falls
-    /// back to the authored-download-size lane if the alias isn't a pick.
-    static func sizeText(
-        forRecommended choice: QuickstartModelChoice,
-        physicalRAMGB: Double
-    ) -> String {
-        guard let pick = RAMBucketedDefault.picks(forPhysicalRAMGB: physicalRAMGB)
-            .first(where: { $0.alias == choice.alias }) else {
-            return sizeText(for: choice)
-        }
-        return recommendationSizeText(from: pick)
-    }
-
     /// The size lane for a shortlist row, cached-aware.
     ///
     /// Every lane has to answer "download, or already here?" the same way.
@@ -4899,6 +4884,7 @@ struct QuickstartView: View {
             startCachedModel(cached)
             return
         }
+        coordinator.chatAfterWarning = nil
         downloadPreflightTask?.cancel()
         downloadPreflightTask = Task { @MainActor in
             await Self.preflightDownload(
@@ -5054,6 +5040,13 @@ struct QuickstartView: View {
     /// the unlikely race where the disk filled further in the few
     /// seconds the banner was on screen, trap them in a warning loop).
     private func kickoffDownload() {
+        if let entry = coordinator.takeChatEntry() {
+            coordinator.beginBackgroundSetup(isCached: false)
+            startSelectedDownload()
+            onStartInBackground()
+            if entry == .inCloud { onStartInCloud() }
+            return
+        }
         beginDownloadPhase()
         startSelectedDownload()
     }

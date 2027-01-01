@@ -25,25 +25,34 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import (
     IncompleteToolCall,
     ModelHTTPError,
+    UnexpectedModelBehavior,
     UsageLimitExceeded,
 )
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.tools import DeferredToolRequests
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from rapid_mlx.api.models import LocalSearchGroundingRequest
 
+from .cloud import cloud_error_code, is_cloud, local_error_code
 from .context import (
     ContextManager,
     ContextSynthesisUnavailableError,
     RuntimeNoticePart,
     context_event,
 )
+from .documents import openings
 from .events import Envelope
 from .execution_metrics import final_generation_metrics
 from .history import _project_messages
-from .model_client import ModelClients, inference_url
+from .model_client import ModelClients, turn_endpoint
 from .presentation import ToolPresentation
 from .tools import TurnDeps, available_tools, toolset, turn_result_byte_limit
 from .tools.action_tools import ActionTools
@@ -75,6 +84,25 @@ class _AttemptError(Exception):
         self.error, self.messages, self.usage = error, messages, usage
 
 
+class EarlierMessage(BaseModel):
+    """A row the client shows that the owner has not stored."""
+
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["user", "assistant"]
+    text: str = Field(default="", max_length=262144)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=32)
+    # Written from files that stay on this Mac.
+    local_only: bool = False
+
+    @model_validator(mode="after")
+    def not_empty(self):
+        if not self.text.strip() and not self.attachment_ids:
+            raise ValueError("an earlier message needs content")
+        if self.role == "assistant" and self.attachment_ids:
+            raise ValueError("only user messages carry attachments")
+        return self
+
+
 class TurnRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     v: Literal[1] = 1
@@ -91,15 +119,48 @@ class TurnRequest(BaseModel):
     thinking: bool = False
     action_tools: bool = True
     approvals: Literal["default", "always"] = "default"
+    # Built-in tools the person turned off.
+    disabled_tools: list[str] = Field(default_factory=list, max_length=64)
+    # Show the person each address before the model opens it.
+    ask_before_fetch: bool = False
+    # The search service chosen in Settings; its key is used once and not stored.
+    web_search_provider: Literal["keenable", "parallel", "tavily", "brave"] | None = (
+        None
+    )
+    web_search_api_key: SecretStr | None = Field(default=None, exclude=True)
+    # Connector tools the person turned on, and those that need no question.
+    connector_tools: list[str] = Field(default_factory=list, max_length=512)
+    approved_connector_tools: list[str] = Field(default_factory=list, max_length=512)
     temperature: float = Field(default=0.7, ge=0, le=2, allow_inf_nan=False)
+    top_p: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
+    repetition_penalty: float | None = Field(
+        default=None, ge=0.5, le=2, allow_inf_nan=False
+    )
+    # What the user asked for in Settings, this chat, or saved memory.
+    instructions: str = Field(default="", max_length=65536)
+    # Cloud models only: the service names the effort each of them should use.
+    reasoning_effort: str | None = Field(default=None, pattern=r"^[a-z]{1,16}$")
     max_tokens: int = Field(default=32768, ge=1, le=32768)
     context_tokens: int = Field(default=32768, ge=512, le=131072)
     mode: Literal["append", "regenerate"] = "append"
+    # Follow this message instead of the end of the branch; "" is the start of
+    # the chat. Editing, asking again and switching answers all come down to it.
+    from_message_id: str | None = Field(default=None, max_length=80)
+    # Rows between that message and this question which the owner never saw: a
+    # chat begun before the harness, or the part of an answer that was stopped.
+    earlier: list[EarlierMessage] = Field(default_factory=list, max_length=4096)
     inference_api_key: SecretStr | None = Field(default=None, exclude=True)
     local_search: LocalSearchGroundingRequest | None = None
 
     @model_validator(mode="after")
     def folder_qa(self):
+        if self.earlier and self.mode == "regenerate":
+            raise ValueError("a question asked again already has its history")
+        if is_cloud(self.inference_url):
+            if self.local_search is not None:
+                raise ValueError("folder chat only runs on this Mac")
+            if self.inference_api_key is None:
+                raise ValueError("a cloud turn requires its key")
         if self.local_search is not None:
             if self.attachment_ids or (
                 self.mode != "regenerate"
@@ -113,12 +174,12 @@ class TurnRequest(BaseModel):
     @field_validator("inference_url")
     @classmethod
     def local_endpoint(cls, value: str) -> str:
-        return inference_url(value)
+        return turn_endpoint(value)
 
 
 # Re-exported for callers that share the chat identity.
 from .prompts import BASE_INSTRUCTIONS as BASE_INSTRUCTIONS
-from .prompts import build_instructions
+from .prompts import FINAL_ANSWER_NOTE, build_instructions
 
 
 def turn_clock(timestamp: datetime | None = None) -> str:
@@ -185,6 +246,43 @@ class BoundedHistory(AbstractCapability[TurnDeps]):
         return await prepare_helper_context(ctx, request_context)
 
 
+async def _stays_local(store, conversation: dict) -> None:
+    """Refuse a chat whose history may quote files never sent anywhere."""
+    if conversation["workspace"] is not None:
+        raise ValueError("a chat with a work folder stays on this Mac")
+    if conversation.get("local_search") or await store.asked_folders(
+        conversation["id"]
+    ):
+        raise ValueError("a chat about a folder stays on this Mac")
+    if await store.used_connectors(conversation["id"]):
+        raise ValueError("a chat that used a connector stays on this Mac")
+    # Documents are part of the prompt, so no tool call would show them leaving.
+    if await store.has_attachments(conversation["id"]):
+        raise ValueError("a chat with attached files stays on this Mac")
+
+
+def _model_settings(request: TurnRequest) -> dict:
+    """Sampling the client chose; an omitted knob keeps the server's default."""
+    if is_cloud(request.inference_url):
+        # Several cloud models refuse sampling knobs, so only send what the
+        # service itself asked for.
+        cloud: dict = {"max_tokens": request.max_tokens}
+        if request.reasoning_effort:
+            cloud["extra_body"] = {"reasoning_effort": request.reasoning_effort}
+        return cloud
+    extra: dict = {"chat_template_kwargs": {"enable_thinking": request.thinking}}
+    if request.repetition_penalty is not None:
+        extra["repetition_penalty"] = request.repetition_penalty
+    settings: dict = {
+        "max_tokens": request.max_tokens,
+        "temperature": request.temperature,
+        "extra_body": extra,
+    }
+    if request.top_p is not None:
+        settings["top_p"] = request.top_p
+    return settings
+
+
 def chat_instructions(ctx: RunContext[TurnDeps]) -> str:
     return build_instructions(ctx.deps, available_tools(ctx.deps))
 
@@ -210,7 +308,10 @@ def chat_agent(instructions, *, tools=True):
         toolsets=[toolset()] if tools else [],
         output_type=[str, DeferredToolRequests] if tools else str,
         capabilities=[BoundedHistory()],
-        retries=0,
+        # A call is checked before its tool runs, so telling the model what was
+        # wrong and letting it call again repeats no action. Small models often
+        # invent an argument. Empty answers have their own recovery below.
+        retries={"tools": 2, "output": 0},
     )
 
 
@@ -226,7 +327,9 @@ class Runtime:
     ):
         self.store = store
         self.actions = ActionTools(store)
-        self.clients = ModelClients()
+        self.clients = ModelClients(
+            cache_persist=not getattr(store, "temporary", False)
+        )
         self.model_override = model
         # Parent turns have no default iteration/tool-count ceiling. Embedders
         # may supply a finite limit; result bytes and context remain bounded.
@@ -291,10 +394,17 @@ class Runtime:
             else:
                 existing, created = await self.store.begin_turn(request.model_dump())
                 return existing, created
+            if is_cloud(request.inference_url):
+                conversation = await self.store.get_conversation(
+                    request.conversation_id
+                )
+                await _stays_local(self.store, conversation)
+                if any(row.local_only for row in request.earlier):
+                    raise ValueError("a chat about a folder stays on this Mac")
             if request.local_search is not None:
                 from .folder_chat import text_history
 
-                rows = await self.store.branch_messages(request.branch_id)
+                rows = await self.store.history(request)
                 if request.mode == "regenerate":
                     latest = next(
                         (
@@ -317,7 +427,7 @@ class Runtime:
                 text_history(rows)
             ids = request.attachment_ids
             if request.mode == "regenerate":
-                rows = await self.store.branch_messages(request.branch_id)
+                rows = await self.store.history(request)
                 # Regenerate replays the latest user message, even when the
                 # branch ends with the assistant reply being replaced.
                 replayed = next(
@@ -355,6 +465,7 @@ class Runtime:
                     )
             turn, created = await self.store.begin_turn(request.model_dump())
             if created:
+                request = request.model_copy(update={"branch_id": turn["branch_id"]})
                 self._signals[request.turn_id] = asyncio.Event()
                 self._volatile[request.turn_id] = {}
                 task = asyncio.create_task(self._run(request, turn))
@@ -499,6 +610,7 @@ class Runtime:
             (row["id"] for row in reversed(rows) if row["role"] == "user"), None
         )
         for row in rows:
+            texts = {}
             for part in row["parts"]:
                 if part["type"] == "attachment":
                     aid = part["attachment_id"]
@@ -509,8 +621,32 @@ class Runtime:
                         attachments[aid] = await self.store.read_attachment_bytes(
                             request.conversation_id, aid
                         )
-                    elif aid not in attachments:
-                        attachments[aid] = (mime, None)
+                    elif mime.startswith("image/"):
+                        attachments.setdefault(aid, (mime, None))
+                    else:
+                        texts[aid] = (
+                            mime,
+                            await self.store.attachment_text(
+                                request.conversation_id, aid
+                            ),
+                        )
+            shown = openings(
+                [text for _, text in texts.values()], request.context_tokens
+            )
+            for (aid, (mime, text)), start in zip(texts.items(), shown, strict=True):
+                attachments[aid] = (mime, (start, len(text)))
+        # A cloud model gets no tool that reads or changes this Mac.
+        cloud = is_cloud(request.inference_url)
+        if cloud:
+            await _stays_local(self.store, conversation)
+        web = self.web_tools
+        if web is not None and request.web_search_provider:
+            web = web.choosing(
+                request.web_search_provider,
+                request.web_search_api_key.get_secret_value()
+                if request.web_search_api_key
+                else "",
+            )
         deps = TurnDeps(
             self.store,
             request.conversation_id,
@@ -522,17 +658,31 @@ class Runtime:
                 and not attachments[p["attachment_id"]][0].startswith("image/")
             ),
             lambda event: self._emit(request.turn_id, event),
-            workspace=conversation.get("workspace"),
+            workspace=None if cloud else conversation.get("workspace"),
             model=request.model,
             surface=request.surface,
-            web=self.web_tools,
-            action_tools=request.action_tools,
-            delegation=self.delegation,
+            web=web,
+            action_tools=request.action_tools and not cloud,
+            # Helpers ask at the same time; the service reserves cost per request.
+            delegation=None if cloud else self.delegation,
             turn_id=request.turn_id if running else "",
             actions=self.actions if running else None,
             approvals_always=request.approvals == "always",
+            user_instructions=request.instructions.strip(),
             usage_limits=self.usage_limits,
+            disabled_tools=frozenset(request.disabled_tools),
+            ask_before_fetch=request.ask_before_fetch,
         )
+        if request.connector_tools and not cloud and request.local_search is None:
+            deps.connector_client = self.clients.connectors(
+                request.inference_url,
+                request.inference_api_key.get_secret_value()
+                if request.inference_api_key
+                else None,
+            )
+            deps.connectors = await deps.connector_client.load(
+                set(request.connector_tools), set(request.approved_connector_tools)
+            )
         model = self.model_override or self.clients.model(
             request.inference_url,
             request.model,
@@ -555,13 +705,14 @@ class Runtime:
         from pydantic_ai.tools import Tool
 
         from .tools import REGISTRY
+        from .tools.connectors import connector_tools
 
         names = available_tools(manager.deps)
         definitions = [
             Tool(spec.function, name=spec.name).tool_def
             for spec in REGISTRY
             if spec.name in names
-        ]
+        ] + [tool.tool_def for tool in connector_tools(manager.deps)]
         parameters = ModelRequestParameters(function_tools=definitions)
         from pydantic_ai.messages import ModelRequest, SystemPromptPart
 
@@ -585,6 +736,9 @@ class Runtime:
         return context_event(measured, request.context_tokens)
 
     async def compact(self, request, instructions=""):
+        if is_cloud(request.inference_url):
+            # Two of these at once would both be paid for; turns compact on their own.
+            raise ValueError("a cloud chat shortens its history by itself")
         manager = await self._context_manager(request)
         changed = await manager.checkpoint_older(manual=True, instructions=instructions)
         return {
@@ -663,13 +817,7 @@ class Runtime:
             deps.prepare_context = manager.prepare
             deps.token_counter = manager.counter
             self._presentations[tid] = ToolPresentation(deps.workspace)
-            settings = {
-                "max_tokens": request.max_tokens,
-                "temperature": request.temperature,
-                "extra_body": {
-                    "chat_template_kwargs": {"enable_thinking": request.thinking}
-                },
-            }
+            settings = _model_settings(request)
             final = ""
             for attempt in range(3):
                 # An exhausted turn gets one retry if its summary is empty.
@@ -703,7 +851,9 @@ class Runtime:
                     usage[key] += getattr(consumed, key, 0)
                 if final.strip() or summary_failed:
                     break
-            if deps.result_budget_exhausted:
+            if deps.result_budget_exhausted and not (
+                deps.web_lookups_spent and final.strip()
+            ):
                 notice = _localized(
                     human_text,
                     "\n\n本轮工具预算已用尽。可以说“继续”来继续未完成的工作。",
@@ -785,6 +935,17 @@ class Runtime:
             logger.error("Chat generation failed: %s", type(error).__name__)
             from .folder_chat import CHINESE_ERRORS, FolderChatError
 
+            service_error = (
+                cloud_error_code(error) if is_cloud(request.inference_url) else None
+            )
+            if service_error and not new_messages:
+                # Nothing was answered: the question is still waiting, and the
+                # client can send it again once the cause is fixed.
+                await self.store.finish_turn(
+                    tid, "error", usage=combined_usage(), error_code=service_error
+                )
+                return
+
             fallback = (
                 _localized(
                     human_text,
@@ -816,7 +977,7 @@ class Runtime:
                 usage=combined_usage(),
                 error_code=error.code
                 if isinstance(error, FolderChatError)
-                else "generation_failed",
+                else service_error or local_error_code(error) or "generation_failed",
             )
         finally:
             await self.delegation.cancel_turn(tid)
@@ -883,6 +1044,7 @@ class Runtime:
         deps.web = None
         deps.workspace = None
         deps.action_tools = False
+        deps.connectors = {}
         deps.delegation = None
         deps.actions = None
         counter = TokenCounter(self.clients, request)
@@ -955,7 +1117,7 @@ class Runtime:
         )
 
     async def _attempt(self, agent, model, history, deps, settings, attempt):
-        history = list(history)
+        history = _without_more_tools(history) if attempt else list(history)
         initial = len(history)
         usage = deps.run_usage if deps.run_usage is not None else RunUsage()
         deferred = None
@@ -1112,12 +1274,14 @@ class Runtime:
                         await deps.snapshot(run.all_messages(), run.usage)
                     if Agent.is_model_request_node(node):
                         pending_text = ""
-                        if attempt == 0 and (
+                        cut_short = (
                             deps.result_budget_exhausted
                             or deps.result_bytes >= deps.result_byte_limit
-                            or (deps.web is not None and deps.web_calls >= 4)
                             or (round_no and deps.read_budget_bytes <= 768)
-                        ):
+                        )
+                        web_spent = deps.web is not None and deps.web_calls >= 4
+                        if attempt == 0 and (cut_short or web_spent):
+                            deps.web_lookups_spent = not cut_short
                             deps.result_budget_exhausted = True
                             new_messages = list(run.new_messages())
                             if not any(
@@ -1234,6 +1398,16 @@ class Runtime:
                     _completed_messages(run.new_messages(), history),
                     run.usage,
                 )
+            except UnexpectedModelBehavior:
+                if attempt or deps.subagent_id:
+                    raise
+                # The model kept calling a tool with arguments it does not take.
+                # Nothing ran, so answer from what there is instead of failing.
+                return (
+                    "",
+                    _completed_messages(run.new_messages(), history),
+                    run.usage,
+                )
             except (
                 UsageLimitExceeded,
                 ModelHTTPError,
@@ -1251,6 +1425,7 @@ class Runtime:
                 ):
                     raise
                 deps.result_budget_exhausted = True
+                deps.web_lookups_spent = False
                 return (
                     "",
                     _completed_messages(run.new_messages(), history),
@@ -1262,6 +1437,25 @@ class Runtime:
                     if pending_text:
                         messages.append(ModelResponse(parts=[TextPart(pending_text)]))
                     await deps.snapshot(messages, run.usage)
+
+
+def _without_more_tools(history) -> list:
+    """Say beside the last tool result that the answer is due.
+
+    Small models keep asking for the tools they have just used, however the
+    system instructions put it. Said in a result, it is not taken for the
+    person's words, so the answer stays in their language. Never stored.
+    """
+    messages = list(history)
+    if not messages or not isinstance(last := messages[-1], ModelRequest):
+        return messages
+    if not last.parts or not isinstance(result := last.parts[-1], ToolReturnPart):
+        return messages
+    content = f"{result.model_response_str()}\n\n{FINAL_ANSWER_NOTE}"
+    messages[-1] = replace(
+        last, parts=[*last.parts[:-1], replace(result, content=content)]
+    )
+    return messages
 
 
 def _completed_messages(messages, prior_messages=()):

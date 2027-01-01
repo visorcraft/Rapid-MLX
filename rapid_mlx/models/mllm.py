@@ -652,7 +652,6 @@ FRAME_FACTOR = 2  # Frames must be divisible by this
 DEFAULT_FPS = 2.0  # Default frames per second for video
 MIN_FRAMES = 4
 MAX_FRAMES = 128  # Practical limit for most MLLMs
-IMAGE_FACTOR = 28  # For smart resize
 
 # Security: File size limits (in bytes)
 MAX_IMAGE_SIZE = 20 * 1024 * 1024  # 20 MB max for images
@@ -756,6 +755,8 @@ def _is_blocked_address(ip_str: str) -> bool:
         return True
     return (
         ip.is_private
+        # Shared address space (100.64.0.0/10) is neither private nor global.
+        or not ip.is_global
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -1598,7 +1599,9 @@ def extract_video_frames_smart(
 
         raise ClientRequestError(VIDEO_INPUT_UNAVAILABLE_MESSAGE) from exc
 
-    cap = cv2.VideoCapture(video_path)
+    from rapid_mlx.video_capture import open_video
+
+    cap = open_video(video_path)
     if not cap.isOpened():
         raise ValueError(f"Cannot open video: {video_path}")
 
@@ -2068,10 +2071,6 @@ class MLXMultimodalLM:
         except Exception as e:
             logger.error(f"Failed to load MLLM: {e}")
             raise
-
-    def get_language_model(self):
-        """Extract the underlying language model for mlx_lm TextModel construction."""
-        return self.model.language_model
 
     def get_tokenizer(self):
         """Get the text tokenizer (not the multimodal processor)."""
@@ -3489,28 +3488,6 @@ class MLXMultimodalLM:
         if self._cache_manager is not None:
             self._cache_manager.clear()
             logger.info("MLLM cache cleared")
-
-    def get_model_info(self) -> dict:
-        """Get information about the loaded model."""
-        if not self._loaded:
-            return {"loaded": False, "model_name": self.model_name}
-
-        info = {
-            "loaded": True,
-            "model_name": self.model_name,
-            "type": "multimodal-language-model",
-            "supports_video": True,
-            "supports_streaming": True,
-            "cache_enabled": self.enable_cache,
-        }
-
-        if self.config:
-            info["model_type"] = getattr(self.config, "model_type", "unknown")
-
-        if self._cache_manager is not None:
-            info["cache_stats"] = self._cache_manager.get_stats()
-
-        return info
 
     @staticmethod
     def list_supported_model_families() -> dict[str, str]:

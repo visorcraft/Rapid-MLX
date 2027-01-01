@@ -382,11 +382,15 @@ jobs:
         env:
           COVERAGE_FILE: coverage-linux-${{ matrix.python-version }}-${{ matrix.shard }}.data
           CI_TEST_SHARD: ${{ matrix.shard }}
+          # Coverage through sys.monitoring records the same lines as the
+          # default tracer at a fraction of the cost (no branch coverage here).
+          COVERAGE_CORE: sysmon
         # Ordinary unit tests are discovered by directory. MLX-bound modules
         # own a requires_mlx marker + collection guard. Tests that deliberately
         # consume a real HF cache or network are non-hermetic and stay outside
         # this hosted lane; live/integration tests and the isolated fake-MLX
-        # process have stable directory boundaries.
+        # process have stable directory boundaries. `loadfile` keeps each file
+        # on one worker, so module fixtures behave as in a serial run.
         run: |
           set -euo pipefail
           ordinary_plan="$RUNNER_TEMP/ordinary-ignores.txt"
@@ -402,6 +406,7 @@ jobs:
             --ignore=tests/headless_mlx \
             -m "not requires_mlx and not real_hf_cache and not requires_network and not slow and not integration and not needle" \
             -o faulthandler_timeout=180 \
+            -n 4 --dist loadfile \
             -v --tb=short --durations=30 \
             --cov=rapid_mlx \
             --cov=scripts.sidecar_macho_inventory \
@@ -568,8 +573,12 @@ jobs:
         # test_dflash_integration.py. The ``or serial_lane`` clause re-admits
         # its mlx_vlm-gated serial-lane tests (#3714) — the only coverage of
         # the DFlash ``_render_prompt`` chat_template_kwargs path on Apple.
+        # Three workers, one test file per worker at a time, as in the
+        # mac-only job below. ``sysmon`` is the interpreter's own line
+        # monitoring: the same covered lines for much less tracing time.
         env:
           COVERAGE_FILE: coverage-apple.data
+          COVERAGE_CORE: sysmon
         run: |
           pytest \
             tests/test_cancellation_protocol.py \
@@ -612,6 +621,7 @@ jobs:
             tests/test_mlx_vlm_vendored_apc_support.py \
             tests/test_mlx_vlm_vendored_inputs.py \
             tests/test_remote_audio_security.py \
+            tests/test_video_capture.py \
             tests/test_mlx_vlm_vendored_generate.py \
             tests/test_mlx_vlm_vendored_speculative.py \
             tests/test_mlx_vlm_vendored_drafters.py \
@@ -649,6 +659,8 @@ jobs:
             tests/test_tool_logits.py \
             tests/test_no_mllm_flag.py \
             tests/test_audio_music_route.py \
+            tests/test_audio_output_format.py \
+            tests/test_audio_resampling.py \
             tests/test_stt_vad_pretrim.py \
             tests/test_stt_openai_shape.py \
             tests/test_stt_impossible_tail.py \
@@ -796,6 +808,7 @@ jobs:
             tests/test_qwen3_5_eager_dispatch.py \
             tests/test_nemotron_h_ssm.py \
             tests/test_qwen36_native_text_cache.py \
+            tests/test_batch_right_padding.py \
             tests/test_compiled_decode.py \
             tests/test_hybrid_state_checkpoints.py \
             tests/test_disconnect_counter_prod_shape.py \
@@ -849,6 +862,7 @@ jobs:
             -v --tb=short \
             -m "not slow" \
             -k "not Integration or serial_lane or explicit_context" \
+            -n 3 --dist loadfile \
             --cov=rapid_mlx \
             --cov-append \
             --cov-report=term-missing

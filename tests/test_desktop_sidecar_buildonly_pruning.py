@@ -1,4 +1,6 @@
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
@@ -23,6 +25,30 @@ def test_torch_and_its_exclusive_dependencies_are_removed() -> None:
     assert 'find_spec("torch") is None' in script
 
 
+def test_packages_nothing_imports_are_removed_before_the_import_smoke() -> None:
+    script = SIDECAR_BUILD.read_text()
+    removals = re.findall(r"^rm -rf \\\n(?:[^\n]*\\\n)*[^\n]*", script, re.M)
+    unused = [block for block in removals if '/hf_transfer"' in block]
+
+    assert len(unused) == 1
+    for path in (
+        "setuptools",
+        "_distutils_hack",
+        "distutils-precedence.pth",
+        "pyparsing",
+        "dateutil",
+        "six.py",
+    ):
+        assert f'"$STAGE/site-packages/{path}"' in unused[0]
+    for package in ("hf_transfer", "setuptools", "pyparsing", "python_dateutil", "six"):
+        assert f'"$STAGE/site-packages/"{package}-*.dist-info' in unused[0]
+    smoke = (
+        'for unused in ("hf_transfer", "setuptools", "pyparsing", "dateutil", "six", '
+        '"scipy"):'
+    )
+    assert script.index(unused[0]) < script.index(smoke)
+
+
 def test_image_processors_stay_reachable_without_torch() -> None:
     script = SIDECAR_BUILD.read_text()
     patch = script.index("(TorchvisionBackend)")
@@ -33,6 +59,23 @@ def test_image_processors_stay_reachable_without_torch() -> None:
     assert "if source.count(old) != 1:" in script
     assert "transformers.AutoImageProcessor.from_pretrained\n" in script
     assert '"SmolVLM", "Idefics2", "Idefics3"' in script
+
+
+def test_torch_model_files_go_but_media_processors_stay() -> None:
+    script = SIDECAR_BUILD.read_text()
+    models = 'find "$STAGE/site-packages/transformers/models"'
+    torch_only, processors = (
+        models + part.split("-print -delete")[0] for part in script.split(models)[1:]
+    )
+
+    # No family is exempt: without PyTorch none of these files can load.
+    assert '-name "modeling_*.py" -o -name "modular_*.py"' in torch_only
+    assert '-not -path "*/transformers/models/auto/*"' in torch_only
+    assert "PRUNE_ARGS" not in torch_only
+    # The processors of every family mlx-vlm serves are kept (#312).
+    assert '"${PRUNE_ARGS[@]}"' in processors
+    assert '-name "image_processing_*.py"' in processors
+    assert "modeling_" not in processors
 
 
 def test_build_payload_pruning_precedes_compileall() -> None:
@@ -73,3 +116,31 @@ def test_arm64_thinning_fails_closed_and_preserves_modes() -> None:
     assert thinning.index('chmod "$mode" "$f.thin.$$"') < thinning.index(
         'mv "$f.thin.$$" "$f"'
     )
+
+
+def test_audio_resampling_is_moved_off_scipy_before_scipy_goes(tmp_path) -> None:
+    script = SIDECAR_BUILD.read_text()
+    removal = script.index('rm -rf "$STAGE/site-packages/scipy" ')
+    patch = script[:removal].rsplit("<<'PY'\n", 1)[1].split("\nPY\n")[0]
+    resample = tmp_path / "mlx_audio/resample.py"
+    phi4 = tmp_path / "mlx_vlm/models/phi4mm/processing_phi4mm.py"
+    resample.parent.mkdir(parents=True)
+    phi4.parent.mkdir(parents=True)
+
+    def run() -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-c", patch, str(tmp_path)], capture_output=True, text=True
+        )
+
+    resample.write_text("from scipy import signal\n")
+    phi4.write_text(
+        "    import scipy.signal\n    scipy.signal.resample_poly(wav, 2, 1)\n" * 3
+    )
+    assert run().returncode == 0
+    assert "scipy" not in resample.read_text() + phi4.read_text()
+
+    resample.write_text("import scipy.signal\n")
+    refused = run()
+    assert refused.returncode != 0
+    assert "mlx_audio/resample.py uses SciPy differently" in refused.stderr
+    assert removal < script.index('"$STAGE/python/bin/python3.12" -m compileall')

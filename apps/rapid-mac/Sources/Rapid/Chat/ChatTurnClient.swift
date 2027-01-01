@@ -6,11 +6,15 @@ typealias ChatTurnEventHandler = @Sendable (ChatWireEnvelope) async throws -> Vo
 /// can stop a gapped stream before any cursor is advanced. Cancelling the reader
 /// only detaches; cancel(turnID:) is the explicit owner operation.
 protocol ChatTurnClient: Sendable {
-    func createConversation(workspace: String) async throws -> ChatWireJSON
+    func createConversation(workspace: String?) async throws -> ChatWireJSON
     func conversation(id: String) async throws -> ChatWireJSON
     func ownerStoreUUID() async throws -> UUID?
     func deleteConversation(id: String) async throws
     func supportsFolderChat() async throws -> Bool
+    func supportsTurnSettings() async throws -> Bool
+    func supportsTurnTools() async throws -> Bool
+    func supportsFromMessage() async throws -> Bool
+    func supportsCloud() async throws -> Bool
     func generationMetrics(conversationID: String, turnID: String) async throws -> SavedGenerationMetrics?
     func setFolderScope(conversationID: String, scope: FolderChatScope?) async throws
     func sourcePreview(conversationID: String, attachmentID: String) async throws -> FolderSourcePreview
@@ -37,11 +41,15 @@ extension ChatTurnClient {
     func ownerStoreUUID() async throws -> UUID? { nil }
     func deleteConversation(id: String) async throws { throw ChatTurnClientError.invalidResponse }
     func supportsFolderChat() async throws -> Bool { false }
+    func supportsTurnSettings() async throws -> Bool { false }
+    func supportsTurnTools() async throws -> Bool { false }
+    func supportsFromMessage() async throws -> Bool { false }
+    func supportsCloud() async throws -> Bool { false }
     func generationMetrics(conversationID: String, turnID: String) async throws -> SavedGenerationMetrics? { nil }
     func setFolderScope(conversationID: String, scope: FolderChatScope?) async throws { throw ChatTurnClientError.invalidResponse }
     func sourcePreview(conversationID: String, attachmentID: String) async throws -> FolderSourcePreview { throw ChatTurnClientError.invalidResponse }
 
-    func createConversation(workspace: String) async throws -> ChatWireJSON { throw ChatTurnClientError.invalidResponse }
+    func createConversation(workspace: String?) async throws -> ChatWireJSON { throw ChatTurnClientError.invalidResponse }
     func conversation(id: String) async throws -> ChatWireJSON { throw ChatTurnClientError.invalidResponse }
 }
 
@@ -101,8 +109,8 @@ actor URLSessionChatTurnClient: ChatTurnClient {
         }
     }
 
-    func createConversation(workspace: String) async throws -> ChatWireJSON {
-        try await json(["conversations"], method: "POST", body: try JSONEncoder().encode(["workspace": workspace]))
+    func createConversation(workspace: String?) async throws -> ChatWireJSON {
+        try await json(["conversations"], method: "POST", body: try JSONEncoder().encode(workspace.map { ["workspace": $0] } ?? [:]))
     }
 
     func conversation(id: String) async throws -> ChatWireJSON {
@@ -122,11 +130,19 @@ actor URLSessionChatTurnClient: ChatTurnClient {
         guard http.statusCode == 204 else { throw ChatTurnClientError.http(status: http.statusCode) }
     }
 
-    func supportsFolderChat() async throws -> Bool {
+    func supportsFolderChat() async throws -> Bool { try await supports("grounded_folder_chat_v1") }
+
+    func supportsTurnSettings() async throws -> Bool { try await supports("turn_settings_v1") }
+    func supportsTurnTools() async throws -> Bool { try await supports("turn_tools_v1") }
+
+    func supportsFromMessage() async throws -> Bool { try await supports("from_message_v1") }
+    func supportsCloud() async throws -> Bool { try await supports("cloud_inference_v1") }
+
+    private func supports(_ capability: String) async throws -> Bool {
         let response: ChatWireJSON = try await json(["capabilities"])
         guard case .object(let value) = response,
               case .object(let capabilities) = value["capabilities"] else { return false }
-        return capabilities["grounded_folder_chat_v1"] == .bool(true)
+        return capabilities[capability] == .bool(true)
     }
 
     func generationMetrics(conversationID: String, turnID: String) async throws -> SavedGenerationMetrics? {

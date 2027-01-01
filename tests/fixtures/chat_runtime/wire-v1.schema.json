@@ -786,6 +786,44 @@
       "title": "PermissionResponse",
       "type": "object"
     },
+    "EarlierMessage": {
+      "additionalProperties": false,
+      "description": "A row the client shows that the owner has not stored.",
+      "properties": {
+        "role": {
+          "enum": [
+            "user",
+            "assistant"
+          ],
+          "title": "Role",
+          "type": "string"
+        },
+        "text": {
+          "default": "",
+          "maxLength": 262144,
+          "title": "Text",
+          "type": "string"
+        },
+        "attachment_ids": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "title": "Attachment Ids",
+          "type": "array"
+        },
+        "local_only": {
+          "default": false,
+          "title": "Local Only",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "role"
+      ],
+      "title": "EarlierMessage",
+      "type": "object"
+    },
     "LocalSearchGroundingRequest": {
       "additionalProperties": false,
       "description": "Explicit registered-folder scope for text-only grounded chat.",
@@ -906,12 +944,120 @@
           "title": "Approvals",
           "type": "string"
         },
+        "disabled_tools": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64,
+          "title": "Disabled Tools",
+          "type": "array"
+        },
+        "ask_before_fetch": {
+          "default": false,
+          "title": "Ask Before Fetch",
+          "type": "boolean"
+        },
+        "web_search_provider": {
+          "anyOf": [
+            {
+              "enum": [
+                "keenable",
+                "parallel",
+                "tavily",
+                "brave"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Web Search Provider"
+        },
+        "web_search_api_key": {
+          "anyOf": [
+            {
+              "format": "password",
+              "type": "string",
+              "writeOnly": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Web Search Api Key"
+        },
+        "connector_tools": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 512,
+          "title": "Connector Tools",
+          "type": "array"
+        },
+        "approved_connector_tools": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 512,
+          "title": "Approved Connector Tools",
+          "type": "array"
+        },
         "temperature": {
           "default": 0.7,
           "maximum": 2,
           "minimum": 0,
           "title": "Temperature",
           "type": "number"
+        },
+        "top_p": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 1,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Top P"
+        },
+        "repetition_penalty": {
+          "anyOf": [
+            {
+              "maximum": 2,
+              "minimum": 0.5,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Repetition Penalty"
+        },
+        "instructions": {
+          "default": "",
+          "maxLength": 65536,
+          "title": "Instructions",
+          "type": "string"
+        },
+        "reasoning_effort": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z]{1,16}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reasoning Effort"
         },
         "max_tokens": {
           "default": 32768,
@@ -935,6 +1081,27 @@
           ],
           "title": "Mode",
           "type": "string"
+        },
+        "from_message_id": {
+          "anyOf": [
+            {
+              "maxLength": 80,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "From Message Id"
+        },
+        "earlier": {
+          "items": {
+            "$ref": "#/$defs/EarlierMessage"
+          },
+          "maxItems": 4096,
+          "title": "Earlier",
+          "type": "array"
         },
         "inference_api_key": {
           "anyOf": [

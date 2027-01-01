@@ -12,7 +12,7 @@ import uuid
 import pytest
 
 from rapid_mlx.chat_runtime.history import _project_messages
-from rapid_mlx.chat_runtime.store import Conflict, Store
+from rapid_mlx.chat_runtime.store import MAX_ATTACHMENT_BYTES, Conflict, Store
 
 
 @pytest.fixture
@@ -105,7 +105,9 @@ async def test_attachments_authorization_cas_and_preserved_edit(store):
     with pytest.raises(KeyError):
         await store.read_attachment(other["id"], a["id"])
     with pytest.raises(ValueError):
-        await store.put_attachment(c["id"], "big.txt", b"x" * (1024 * 1024 + 1))
+        await store.put_attachment(
+            c["id"], "big.txt", b"x" * (MAX_ATTACHMENT_BYTES + 1)
+        )
     with pytest.raises(UnicodeDecodeError):
         await store.put_attachment(c["id"], "binary", b"\xff")
     await completed(store, request(c, attachment_ids=[a["id"]]))
@@ -429,3 +431,28 @@ async def test_history_summaries_derive_title_and_selected_branch_message_count(
     )
     assert summary["display_title"] == "New chat"
     assert summary["message_count"] == 0
+
+
+async def test_turn_settings_are_part_of_idempotency_but_not_old_hashes(store):
+    conversation = await store.create_conversation()
+    plain = request(conversation)
+    await store.begin_turn(plain)
+    # An older client's replay, without the newer fields, is the same request.
+    _, created = await store.begin_turn(
+        {**plain, "top_p": None, "repetition_penalty": None, "instructions": ""}
+    )
+    assert not created
+    with pytest.raises(Conflict):
+        await store.begin_turn({**plain, "instructions": "Be brief."})
+
+
+async def test_temporary_store_reads_attachments_back_without_writing(tmp_path):
+    store = await Store.open(tmp_path / "chat", temporary=True)
+    try:
+        chat = await store.create_conversation()
+        saved = await store.put_attachment(chat["id"], "a.txt", b"private words")
+        text = await store.read_attachment(chat["id"], saved["id"])
+        assert text == "private words"
+        assert not (tmp_path / "chat").exists()
+    finally:
+        await store.close()

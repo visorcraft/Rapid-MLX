@@ -289,17 +289,6 @@ class MCPTool:
         """Get namespaced tool name (server__tool)."""
         return f"{self.server_name}__{self.name}"
 
-    def to_openai_format(self) -> dict[str, Any]:
-        """Convert to OpenAI function calling format."""
-        return {
-            "type": "function",
-            "function": {
-                "name": self.full_name,
-                "description": self.description,
-                "parameters": self.input_schema,
-            },
-        }
-
 
 @dataclass
 class MCPToolResult:
@@ -309,6 +298,8 @@ class MCPToolResult:
     content: Any
     is_error: bool = False
     error_message: str | None = None
+    # No answer came back after the call was sent, so the tool may have acted.
+    may_have_run: bool = False
 
     def to_message(self, tool_call_id: str) -> dict[str, Any]:
         """Convert to OpenAI tool result message format."""

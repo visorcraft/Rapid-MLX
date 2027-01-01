@@ -36,6 +36,16 @@ actor FakeChatTurnClient: ChatTurnClient {
     func setFolderGate(capability: Bool, gate: @escaping @Sendable () async -> Void) {
         if capability { capabilityGate = gate } else { scopeGate = gate }
     }
+    private(set) var turnSettingsSupported = true
+    func pretendToBeOlder() { turnSettingsSupported = false }
+    func supportsTurnSettings() async throws -> Bool { turnSettingsSupported }
+    private var turnToolsSupported = true
+    func withoutTurnTools() { turnToolsSupported = false }
+    func supportsTurnTools() async throws -> Bool { turnSettingsSupported && turnToolsSupported }
+    func supportsFromMessage() async throws -> Bool { turnSettingsSupported }
+    func supportsCloud() async throws -> Bool { turnSettingsSupported }
+    private var revision = 0
+    func alreadyAnswered() { revision = 1 }
     var folderChatSupported = false
     private(set) var folderScopes: [FolderChatScope?] = []
     func enableFolderChat() { folderChatSupported = true }
@@ -67,8 +77,11 @@ actor FakeChatTurnClient: ChatTurnClient {
     func enableTurnSubstitution() { substituteTurnID = true }
     func setFrames(_ value: [Data]) { frames = value }
     func setReceipt(_ value: ChatWireJSON) { receipt = value }
-    func createConversation(workspace: String) async throws -> ChatWireJSON { if malformedConversation { return .object(["id": .string("c")]) }; return .object(["id": .string("c"), "branch_id": .string("b"), "branches": .array([.object(["id": .string("b"), "revision": .integer(0)])])]) }
-    func conversation(id: String) async throws -> ChatWireJSON { try await createConversation(workspace: "") }
+    func createConversation(workspace: String?) async throws -> ChatWireJSON { workspaces.append(workspace); if malformedConversation { return .object(["id": .string("c")]) }; return .object(["id": .string("c"), "branch_id": .string("b"), "branches": .array([.object(["id": .string("b"), "revision": .integer(revision)])])]) }
+    private var conversationIsGone = false
+    func forgetConversation() { conversationIsGone = true }
+    func conversation(id: String) async throws -> ChatWireJSON { if conversationIsGone { throw ChatTurnClientError.http(status: 404) }; return try await createConversation(workspace: "") }
+    private(set) var workspaces: [String?] = []
     private(set) var calls: [Call] = []
     var frames: [Data]
     let contextValue: ChatWireContextEvent
