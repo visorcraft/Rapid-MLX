@@ -6296,10 +6296,9 @@ class Scheduler:
             resp.uid
             for resp in prompt_responses
             if getattr(resp, "end_of_prompt", False)
-            and not _skip_prefix_cache(
-                self.requests.get(self.uid_to_request_id.get(resp.uid, ""))
-            )
-            if self.requests.get(self.uid_to_request_id.get(resp.uid, "")) is not None
+            and (req := self.requests.get(self.uid_to_request_id.get(resp.uid, "")))
+            is not None
+            and not _skip_prefix_cache(req)
         ]
         if not promoted_uids:
             return

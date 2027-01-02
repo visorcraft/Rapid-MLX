@@ -4937,6 +4937,80 @@ class TestRapidMLXMongrelKV(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "diffusion"):
                     asyncio.run(_gen_alias())
 
+    def test_upstream_merge_salted_overlong_stats_stale_uid_and_bos_count(self):
+        from unittest import mock
+        from rapid_mlx.memory_cache import MemoryAwarePrefixCache, MemoryCacheConfig
+        from rapid_mlx.prompt_tokenization import encode_prompt
+        from rapid_mlx.scheduler import Scheduler
+
+        # 1. Salted store rejects overlong or mismatched-offset caches and updates stats on fetch.
+        class _Layer:
+            def __init__(self, offset: int):
+                self.offset = offset
+                self.keys = None
+                self.values = None
+
+            def trim(self, n: int) -> int:
+                self.offset = max(0, self.offset - n)
+                return n
+
+        mc = MemoryAwarePrefixCache(
+            SimpleNamespace(), MemoryCacheConfig(max_memory_mb=64)
+        )
+        with mock.patch("rapid_mlx.memory_cache._trim_to_offset", side_effect=lambda c: c), mock.patch(
+            "rapid_mlx.memory_cache.estimate_kv_cache_memory", return_value=64
+        ):
+            # Overlong cache (offset 5 > len(tokens)=3) must be rejected.
+            self.assertFalse(mc.store([1, 2, 3], [_Layer(5), _Layer(5)], cache_salt="s1"))
+            # Mismatched offsets across layers must be rejected.
+            self.assertFalse(mc.store([1, 2, 3], [_Layer(2), _Layer(3)], cache_salt="s1"))
+            # Exact / valid cache is accepted.
+            self.assertTrue(mc.store([1, 2, 3], [_Layer(3), _Layer(3)], cache_salt="s1"))
+
+            # Miss increments misses.
+            c_miss, rem_miss = mc.fetch([9, 9], cache_salt="s1")
+            self.assertIsNone(c_miss)
+            self.assertEqual(rem_miss, [9, 9])
+            self.assertEqual(mc._stats.misses, 1)
+            self.assertEqual(mc._stats.hits, 0)
+
+            # Exact hit increments hits and tokens_saved.
+            c_hit, rem_hit = mc.fetch([1, 2, 3], cache_salt="s1")
+            self.assertIsNotNone(c_hit)
+            self.assertEqual(rem_hit, [])
+            self.assertEqual(mc._stats.hits, 1)
+            self.assertEqual(mc._stats.tokens_saved, 3)
+
+            # Prefix hit increments hits and tokens_saved by matched length.
+            c_pref, rem_pref = mc.fetch([1, 2, 3, 4], cache_salt="s1")
+            self.assertIsNotNone(c_pref)
+            self.assertEqual(rem_pref, [4])
+            self.assertEqual(mc._stats.hits, 2)
+            self.assertEqual(mc._stats.tokens_saved, 6)
+
+        # 2. _snapshot_promoted_prompts skips stale UIDs without AttributeError.
+        sched = Scheduler.__new__(Scheduler)
+        sched._prompt_cache_save_cb = lambda *a, **kw: None
+        sched.requests = {}
+        sched.uid_to_request_id = {}
+        sched.batch_generator = SimpleNamespace(
+            extract_cache=mock.Mock(return_value={})
+        )
+        stale_resp = SimpleNamespace(uid=999, end_of_prompt=True)
+        sched._snapshot_promoted_prompts([stale_resp])
+        sched.batch_generator.extract_cache.assert_not_called()
+
+        # 3. BOS-aware encode_prompt avoids double-counting existing BOS in completions route.
+        class _BosTok:
+            bos_token = "<bos>"
+
+            def encode(self, text: str, add_special_tokens: bool = True):
+                toks = [10, 20]
+                return ([1] + toks) if add_special_tokens else toks
+
+        self.assertEqual(len(encode_prompt(_BosTok(), "<bos>hello")), 2)
+        self.assertEqual(len(encode_prompt(_BosTok(), "hello")), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

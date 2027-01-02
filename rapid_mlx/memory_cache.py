@@ -3450,6 +3450,7 @@ class MemoryAwarePrefixCache:
     ) -> tuple[list[Any] | None, list[int]]:
         """Lookup strictly within an isolated RAM-only salted namespace (I4)."""
         if not isinstance(cache_salt, str) or not cache_salt or not tokens:
+            self._stats.misses += 1
             self._last_match_type = "miss"
             return None, list(tokens)
         tokens_key = tuple(tokens)
@@ -3457,6 +3458,7 @@ class MemoryAwarePrefixCache:
             bucket = self._salted_entries.get(cache_salt)
             skeys = self._salted_sorted_keys.get(cache_salt)
             if not bucket or not skeys:
+                self._stats.misses += 1
                 self._last_match_type = "miss"
                 return None, list(tokens)
 
@@ -3465,6 +3467,8 @@ class MemoryAwarePrefixCache:
             if exact is not None:
                 bucket.move_to_end(tokens_key)
                 self._salted_lru.move_to_end((cache_salt, tokens_key))
+                self._stats.hits += 1
+                self._stats.tokens_saved += len(tokens)
                 self._last_match_type = "exact"
                 return copy.deepcopy(exact.cache), []
 
@@ -3507,6 +3511,7 @@ class MemoryAwarePrefixCache:
                         )
 
             if best_entry is None or best_key is None or best_matched <= 0:
+                self._stats.misses += 1
                 self._last_match_type = "miss"
                 return None, list(tokens)
 
@@ -3519,9 +3524,12 @@ class MemoryAwarePrefixCache:
                 for layer in out_cache:
                     trim_fn = getattr(layer, "trim", None)
                     if not callable(trim_fn):
+                        self._stats.misses += 1
                         self._last_match_type = "miss"
                         return None, list(tokens)
                     trim_fn(trim_n)
+            self._stats.hits += 1
+            self._stats.tokens_saved += best_matched
             self._last_match_type = best_kind
             return out_cache, list(tokens[best_matched:])
 
@@ -3537,6 +3545,16 @@ class MemoryAwarePrefixCache:
             or _cache_has_non_trimmable(cache)
         ):
             return False
+        # Rewinding cuts a cache by a number of tokens, so one that is longer than
+        # its tokens would keep part of this conversation in another one.
+        length = max(_lengths(cache), default=0)
+        if length > len(tokens):
+            logger.warning(
+                "[cache_store] not kept (salted): the cache holds %d tokens, expected %d",
+                length,
+                len(tokens),
+            )
+            return False
         trimmed = _trim_to_offset(copy.deepcopy(cache))
         # Ensure stored cache length covers len(tokens); clamp tokens if needed
         # (standard decode leaves the final sampled token un-fed in cache).
@@ -3548,7 +3566,8 @@ class MemoryAwarePrefixCache:
         if not cache_offsets:
             return False
         min_off = min(cache_offsets)
-        if min_off <= 0:
+        max_off = max(cache_offsets)
+        if min_off <= 0 or max_off > len(tokens) or max_off != min_off:
             return False
         eff_tokens = list(tokens[:min_off])
         if not eff_tokens:

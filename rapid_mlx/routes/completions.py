@@ -596,7 +596,7 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
                     detail="MongrelKV injection supports a single prompt per /v1/completions request",
                 )
             _comp_tok_count = (
-                len(engine.tokenizer.encode(prompts[0]))
+                len(encode_prompt(engine.tokenizer, prompts[0]))
                 if hasattr(engine, "tokenizer") and engine.tokenizer is not None
                 else None
             )
